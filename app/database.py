@@ -109,6 +109,14 @@ def criar_tabelas():
 
             CREATE INDEX IF NOT EXISTS sala_mensagens_sala ON sala_mensagens (sala_id, id);
 
+            CREATE TABLE IF NOT EXISTS redefinicoes_de_senha (
+                token_hash TEXT PRIMARY KEY,
+                usuario_id INTEGER NOT NULL REFERENCES usuarios(id) ON DELETE CASCADE,
+                expira_em REAL NOT NULL,
+                usado INTEGER NOT NULL DEFAULT 0,
+                criado_em REAL NOT NULL
+            );
+
             CREATE TABLE IF NOT EXISTS configuracoes (
                 chave TEXT PRIMARY KEY,
                 valor TEXT NOT NULL
@@ -142,14 +150,27 @@ COLUNAS_NOVAS_DE_USUARIOS = {
     "pronomes": "TEXT NOT NULL DEFAULT ''",
     "destaques": "TEXT NOT NULL DEFAULT '[]'",
     "termos_aceitos_em": "TEXT",
+    "suspenso_em": "TEXT",
+}
+
+COLUNAS_NOVAS = {
+    "usuarios": COLUNAS_NOVAS_DE_USUARIOS,
+    "sessoes": {"ultimo_uso": "REAL"},
+    "denuncias": {
+        "status": "TEXT NOT NULL DEFAULT 'aberta'",
+        "decisao": "TEXT",
+        "nota": "TEXT",
+        "resolvida_em": "TEXT",
+    },
 }
 
 
 def adicionar_colunas_que_faltam(conexao):
-    existentes = {linha["name"] for linha in conexao.execute("PRAGMA table_info(usuarios)")}
-    for coluna, definicao in COLUNAS_NOVAS_DE_USUARIOS.items():
-        if coluna not in existentes:
-            conexao.execute(f"ALTER TABLE usuarios ADD COLUMN {coluna} {definicao}")
+    for tabela, colunas in COLUNAS_NOVAS.items():
+        existentes = {linha["name"] for linha in conexao.execute(f"PRAGMA table_info({tabela})")}
+        for coluna, definicao in colunas.items():
+            if coluna not in existentes:
+                conexao.execute(f"ALTER TABLE {tabela} ADD COLUMN {coluna} {definicao}")
 
 
 def salvar_titulo(conexao, tmdb_id, tipo, titulo, sinopse, poster, lancamento, nota, popularidade, genero_ids):

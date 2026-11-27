@@ -1,4 +1,7 @@
 import asyncio
+import hashlib
+import os
+import html
 import base64
 import json
 import re
@@ -12,11 +15,12 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 import httpx
-from fastapi import Depends, FastAPI, Header, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi import BackgroundTasks, Depends, FastAPI, Header, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel
 
+from app.correio import enviar_email
 from app.database import (
     conectar,
     contar_titulos,
@@ -32,6 +36,8 @@ from app.seguranca import conferir_senha, gerar_hash, novo_token
 from app.tmdb import IMAGEM_URL, chave_configurada, pedir
 
 UM_DIA = 60 * 60 * 24
+EMAIL_DO_SUPORTE = os.getenv("EMAIL_DO_SUPORTE", "amandaafsoarees@gmail.com")
+ADMINS = {email.strip().lower() for email in os.getenv("ADMINS", "").split(",") if email.strip()}
 FOTO_URL = "https://image.tmdb.org/t/p/w185"
 GENEROS_ESCONDIDOS = ("Cinema TV",)
 
@@ -45,6 +51,11 @@ app.add_middleware(
 )
 
 criar_tabelas()
+
+with conectar() as _conexao:
+    _conexao.execute(
+        "DELETE FROM sessoes WHERE ultimo_uso IS NOT NULL AND ultimo_uso < ?", (time.time() - 30 * 24 * 60 * 60,)
+    )
 
 estado = {"importando": False}
 
@@ -406,27 +417,54 @@ def perfil_publico(conexao, usuario):
     }
 
 
+def eh_admin(usuario):
+    return usuario["email"].lower() in ADMINS
+
+
 def usuario_para_site(conexao, usuario):
-    return {**perfil_publico(conexao, usuario), "email": usuario["email"]}
+    return {**perfil_publico(conexao, usuario), "email": usuario["email"], "admin": eh_admin(usuario)}
 
 
 def abrir_sessao(conexao, usuario):
     token = novo_token()
-    conexao.execute("INSERT INTO sessoes (token, usuario_id) VALUES (?, ?)", (token, usuario["id"]))
+    conexao.execute(
+        "INSERT INTO sessoes (token, usuario_id, ultimo_uso) VALUES (?, ?, ?)", (token, usuario["id"], time.time())
+    )
     return {"token": token, "usuario": usuario_para_site(conexao, usuario)}
 
 
+VALIDADE_DA_SESSAO = 30 * UM_DIA
+ATUALIZAR_USO_A_CADA = 60 * 60
+
+
 def usuario_pelo_token(token):
+    if not token:
+        return None
+    agora = time.time()
     with conectar() as conexao:
-        usuario = conexao.execute(
+        linha = conexao.execute(
             """
-            SELECT u.* FROM sessoes s
+            SELECT u.*, s.ultimo_uso AS sessao_ultimo_uso FROM sessoes s
             JOIN usuarios u ON u.id = s.usuario_id
             WHERE s.token = ?
             """,
             (token,),
         ).fetchone()
-    return dict(usuario) if usuario else None
+        if not linha:
+            return None
+        ultimo_uso = linha["sessao_ultimo_uso"]
+        if ultimo_uso is not None and agora - ultimo_uso > VALIDADE_DA_SESSAO:
+            conexao.execute("DELETE FROM sessoes WHERE token = ?", (token,))
+            return None
+        if ultimo_uso is None or agora - ultimo_uso > ATUALIZAR_USO_A_CADA:
+            conexao.execute("UPDATE sessoes SET ultimo_uso = ? WHERE token = ?", (agora, token))
+    usuario = dict(linha)
+    usuario.pop("sessao_ultimo_uso", None)
+    return usuario
+
+
+def mensagem_de_conta_suspensa():
+    return f"Sua conta foi suspensa por desrespeitar os Termos de uso. Se acha que foi engano, escreva para {EMAIL_DO_SUPORTE}."
 
 
 def usuario_logado(authorization: str | None = Header(default=None)):
@@ -435,7 +473,40 @@ def usuario_logado(authorization: str | None = Header(default=None)):
     usuario = usuario_pelo_token(authorization.removeprefix("Bearer ").strip())
     if not usuario:
         raise HTTPException(status_code=401, detail="Sua sessão expirou. Entre de novo.")
+    if usuario["suspenso_em"]:
+        raise HTTPException(status_code=403, detail=mensagem_de_conta_suspensa())
     return usuario
+
+
+JANELA_DE_TENTATIVAS = 15 * 60
+TENTATIVAS_PERMITIDAS = 5
+tentativas_erradas: dict[str, list[float]] = {}
+trava_das_tentativas = threading.Lock()
+
+
+def tentativas_recentes(email):
+    limite = time.time() - JANELA_DE_TENTATIVAS
+    lista = [t for t in tentativas_erradas.get(email, []) if t > limite]
+    if lista:
+        tentativas_erradas[email] = lista
+    else:
+        tentativas_erradas.pop(email, None)
+    return lista
+
+
+def tentativas_demais(email):
+    with trava_das_tentativas:
+        return len(tentativas_recentes(email)) >= TENTATIVAS_PERMITIDAS
+
+
+def anotar_tentativa_errada(email):
+    with trava_das_tentativas:
+        tentativas_erradas[email] = tentativas_recentes(email) + [time.time()]
+
+
+def limpar_tentativas(email):
+    with trava_das_tentativas:
+        tentativas_erradas.pop(email, None)
 
 
 @app.post("/cadastro")
@@ -472,13 +543,130 @@ def cadastrar(dados: DadosCadastro):
         return abrir_sessao(conexao, usuario)
 
 
+ENDERECO_DO_SITE = os.getenv("ENDERECO_DO_SITE", "http://localhost:5173").rstrip("/")
+VALIDADE_DO_LINK = 60 * 60
+PEDIDOS_POR_HORA = 3
+
+
+class PedidoDeNovaSenha(BaseModel):
+    email: str
+
+
+class NovaSenha(BaseModel):
+    token: str
+    senha: str
+
+
+def hash_do_token(token):
+    return hashlib.sha256(token.encode()).hexdigest()
+
+
+def email_de_nova_senha(nome, link):
+    primeiro_nome = nome.replace(" (teste)", "").split(" ")[0]
+    texto = (
+        f"Oi, {primeiro_nome}!\n\n"
+        "Alguém (esperamos que você) pediu para trocar a senha da sua conta no Contracena.\n\n"
+        f"Para criar uma senha nova, abra este link:\n{link}\n\n"
+        "O link vale por 1 hora e só funciona uma vez.\n"
+        "Se não foi você, pode ignorar este e-mail: sua senha continua a mesma.\n\n"
+        "Contracena"
+    )
+    nome_seguro = html.escape(primeiro_nome)
+    link_seguro = html.escape(link, quote=True)
+    corpo = f"""
+    <div style="background:#fdf6f6;padding:32px 16px;font-family:Arial,sans-serif;color:#111111">
+      <div style="max-width:480px;margin:0 auto;background:#ffffff;border:1px solid #111111;padding:32px">
+        <p style="margin:0 0 24px;font-size:28px;font-weight:bold;letter-spacing:-0.5px">
+          CONTRA<span style="color:#e0143c">CENA</span>
+        </p>
+        <p style="margin:0 0 16px;font-size:16px">Oi, {nome_seguro}!</p>
+        <p style="margin:0 0 24px;font-size:16px;line-height:1.5">
+          Alguém (esperamos que você) pediu para trocar a senha da sua conta. É só clicar no botão para criar uma nova.
+        </p>
+        <a href="{link_seguro}" style="display:inline-block;background:#e0143c;color:#ffffff;text-decoration:none;
+          padding:14px 24px;font-size:16px;font-weight:bold">Criar senha nova</a>
+        <p style="margin:24px 0 0;font-size:13px;line-height:1.5;color:#555555">
+          O link vale por 1 hora e só funciona uma vez. Se não foi você, pode ignorar este e-mail: sua senha continua a mesma.
+        </p>
+      </div>
+    </div>
+    """
+    return texto, corpo
+
+
+@app.post("/senha/esqueci")
+def esqueci_a_senha(dados: PedidoDeNovaSenha, tarefas: BackgroundTasks):
+    resposta = {"ok": True}
+    email = dados.email.strip().lower()
+    if "@" not in email:
+        return resposta
+
+    agora = time.time()
+    with conectar() as conexao:
+        usuario = conexao.execute("SELECT * FROM usuarios WHERE email = ? AND teste = 0", (email,)).fetchone()
+        if not usuario:
+            return resposta
+
+        pedidos_recentes = conexao.execute(
+            "SELECT COUNT(*) AS total FROM redefinicoes_de_senha WHERE usuario_id = ? AND criado_em > ?",
+            (usuario["id"], agora - 60 * 60),
+        ).fetchone()["total"]
+        if pedidos_recentes >= PEDIDOS_POR_HORA:
+            return resposta
+
+        token = secrets.token_urlsafe(32)
+        conexao.execute("UPDATE redefinicoes_de_senha SET usado = 1 WHERE usuario_id = ?", (usuario["id"],))
+        conexao.execute(
+            "INSERT INTO redefinicoes_de_senha (token_hash, usuario_id, expira_em, criado_em) VALUES (?, ?, ?, ?)",
+            (hash_do_token(token), usuario["id"], agora + VALIDADE_DO_LINK, agora),
+        )
+
+    link = f"{ENDERECO_DO_SITE}/?redefinir={token}"
+    texto, corpo = email_de_nova_senha(usuario["nome"], link)
+    tarefas.add_task(enviar_email, usuario["email"], "Crie uma senha nova no Contracena", texto, corpo)
+    return resposta
+
+
+@app.post("/senha/redefinir")
+def redefinir_a_senha(dados: NovaSenha):
+    if len(dados.senha) < 6:
+        raise HTTPException(status_code=400, detail="A senha precisa ter pelo menos 6 caracteres.")
+
+    with conectar() as conexao:
+        pedido = conexao.execute(
+            "SELECT * FROM redefinicoes_de_senha WHERE token_hash = ?", (hash_do_token(dados.token),)
+        ).fetchone()
+        if not pedido or pedido["usado"] or pedido["expira_em"] < time.time():
+            raise HTTPException(
+                status_code=400,
+                detail="Esse link não vale mais. Ele pode ter expirado ou já ter sido usado. Peça um novo.",
+            )
+
+        conexao.execute("UPDATE redefinicoes_de_senha SET usado = 1 WHERE usuario_id = ?", (pedido["usuario_id"],))
+        conexao.execute(
+            "UPDATE usuarios SET senha_hash = ? WHERE id = ?", (gerar_hash(dados.senha), pedido["usuario_id"])
+        )
+        conexao.execute("DELETE FROM sessoes WHERE usuario_id = ?", (pedido["usuario_id"],))
+        usuario = conexao.execute("SELECT * FROM usuarios WHERE id = ?", (pedido["usuario_id"],)).fetchone()
+        return abrir_sessao(conexao, usuario)
+
+
 @app.post("/login")
 def entrar(dados: DadosLogin):
     email = dados.email.strip().lower()
+    if tentativas_demais(email):
+        raise HTTPException(
+            status_code=429,
+            detail="Muitas tentativas erradas. Por segurança, espere 15 minutos ou use \"Esqueci minha senha\".",
+        )
     with conectar() as conexao:
         usuario = conexao.execute("SELECT * FROM usuarios WHERE email = ?", (email,)).fetchone()
         if not usuario or not conferir_senha(dados.senha, usuario["senha_hash"]):
+            anotar_tentativa_errada(email)
             raise HTTPException(status_code=401, detail="E-mail ou senha incorretos.")
+        if usuario["suspenso_em"]:
+            raise HTTPException(status_code=403, detail=mensagem_de_conta_suspensa())
+        limpar_tentativas(email)
         return abrir_sessao(conexao, usuario)
 
 
@@ -897,8 +1085,10 @@ def ids_bloqueados(conexao, usuario_id):
         SELECT para_id AS outro FROM bloqueios WHERE de_id = ?
         UNION
         SELECT de_id AS outro FROM bloqueios WHERE para_id = ?
+        UNION
+        SELECT id AS outro FROM usuarios WHERE suspenso_em IS NOT NULL AND id != ?
         """,
-        (usuario_id, usuario_id),
+        (usuario_id, usuario_id, usuario_id),
     ).fetchall()
     return {linha["outro"] for linha in linhas}
 
@@ -986,6 +1176,7 @@ def listar_conversas(usuario=Depends(usuario_logado)):
             )
             AND u.id NOT IN (SELECT para_id FROM bloqueios WHERE de_id = ?)
             AND u.id NOT IN (SELECT de_id FROM bloqueios WHERE para_id = ?)
+            AND u.suspenso_em IS NULL
             """,
             (usuario["id"], usuario["id"], usuario["id"]),
         ).fetchall()
@@ -1543,10 +1734,184 @@ async def tratar_aviso_da_sala(websocket, usuario, dados):
         )
 
 
+DECISOES = {"arquivar": "arquivada", "suspender": "suspensa"}
+LIMITE_DA_NOTA = 500
+
+
+class DecisaoDeModeracao(BaseModel):
+    acao: str
+    nota: str = ""
+
+
+def admin_logado(usuario=Depends(usuario_logado)):
+    if not eh_admin(usuario):
+        raise HTTPException(status_code=404, detail="Página não encontrada")
+    return usuario
+
+
+def pessoa_na_moderacao(conexao, usuario_id):
+    if usuario_id is None:
+        return None
+    pessoa = conexao.execute("SELECT * FROM usuarios WHERE id = ?", (usuario_id,)).fetchone()
+    if not pessoa:
+        return None
+    recebidas = conexao.execute("SELECT COUNT(*) AS total FROM denuncias WHERE para_id = ?", (usuario_id,)).fetchone()
+    return {
+        "id": pessoa["id"],
+        "nome": pessoa["nome"],
+        "fotoUrl": caminho_da_imagem(pessoa["foto"]),
+        "teste": bool(pessoa["teste"]),
+        "suspensoEm": pessoa["suspenso_em"],
+        "denunciasRecebidas": recebidas["total"],
+        "criadaEm": pessoa["criado_em"],
+    }
+
+
+def denuncia_para_moderacao(conexao, denuncia):
+    conversa = []
+    if denuncia["de_id"] and denuncia["para_id"]:
+        linhas = conexao.execute(
+            """
+            SELECT * FROM (
+                SELECT * FROM mensagens
+                WHERE (de_id = ? AND para_id = ?) OR (de_id = ? AND para_id = ?)
+                ORDER BY id DESC LIMIT 20
+            ) ORDER BY id
+            """,
+            (denuncia["de_id"], denuncia["para_id"], denuncia["para_id"], denuncia["de_id"]),
+        ).fetchall()
+        conversa = [
+            {
+                "id": m["id"],
+                "doDenunciado": m["de_id"] == denuncia["para_id"],
+                "texto": m["texto"],
+                "criadoEm": m["criado_em"],
+            }
+            for m in linhas
+        ]
+    return {
+        "id": denuncia["id"],
+        "motivo": denuncia["motivo"],
+        "motivoTexto": MOTIVOS_DE_DENUNCIA.get(denuncia["motivo"], denuncia["motivo"]),
+        "detalhes": denuncia["detalhes"],
+        "criadaEm": denuncia["criado_em"],
+        "status": denuncia["status"],
+        "decisao": denuncia["decisao"],
+        "nota": denuncia["nota"],
+        "resolvidaEm": denuncia["resolvida_em"],
+        "denunciante": pessoa_na_moderacao(conexao, denuncia["de_id"]),
+        "denunciado": pessoa_na_moderacao(conexao, denuncia["para_id"]),
+        "conversa": conversa,
+    }
+
+
+async def tirar_do_ar(usuario_id):
+    for websocket in list(conexoes_abertas.pop(usuario_id, set())):
+        try:
+            await websocket.close()
+        except Exception:
+            pass
+    for sala_id, quem in list(presencas.items()):
+        for websocket, pessoa in list(quem.items()):
+            if pessoa["id"] == usuario_id:
+                quem.pop(websocket, None)
+        await avisar_presenca(sala_id)
+    with conectar() as conexao:
+        salas = conexao.execute("SELECT id FROM salas WHERE dono_id = ? AND ativa = 1", (usuario_id,)).fetchall()
+        conexao.execute("UPDATE salas SET ativa = 0 WHERE dono_id = ?", (usuario_id,))
+    for sala in salas:
+        await encerrar_presencas(sala["id"])
+
+
+@app.get("/moderacao/denuncias")
+def listar_denuncias(status: str = "aberta", admin=Depends(admin_logado)):
+    if status not in ("aberta", "resolvida"):
+        status = "aberta"
+    ordem = "d.criado_em ASC" if status == "aberta" else "d.resolvida_em DESC"
+    with conectar() as conexao:
+        denuncias = conexao.execute(
+            f"SELECT d.* FROM denuncias d WHERE d.status = ? ORDER BY {ordem} LIMIT 200", (status,)
+        ).fetchall()
+        abertas = conexao.execute("SELECT COUNT(*) AS total FROM denuncias WHERE status = 'aberta'").fetchone()
+        return {
+            "abertas": abertas["total"],
+            "denuncias": [denuncia_para_moderacao(conexao, d) for d in denuncias],
+        }
+
+
+@app.post("/moderacao/denuncias/{denuncia_id}")
+async def decidir_denuncia(denuncia_id: int, dados: DecisaoDeModeracao, admin=Depends(admin_logado)):
+    if dados.acao not in DECISOES:
+        raise HTTPException(status_code=400, detail="Escolha arquivar ou suspender.")
+    nota = dados.nota.strip()
+    if len(nota) > LIMITE_DA_NOTA:
+        raise HTTPException(status_code=400, detail=f"A anotação pode ter no máximo {LIMITE_DA_NOTA} caracteres.")
+
+    with conectar() as conexao:
+        denuncia = conexao.execute("SELECT * FROM denuncias WHERE id = ?", (denuncia_id,)).fetchone()
+        if not denuncia:
+            raise HTTPException(status_code=404, detail="Denúncia não encontrada")
+        if denuncia["status"] != "aberta":
+            raise HTTPException(status_code=400, detail="Essa denúncia já foi resolvida.")
+
+        suspender = dados.acao == "suspender"
+        denunciado = None
+        if suspender:
+            if denuncia["para_id"] is None:
+                raise HTTPException(status_code=400, detail="Essa conta não existe mais.")
+            denunciado = conexao.execute("SELECT * FROM usuarios WHERE id = ?", (denuncia["para_id"],)).fetchone()
+            if denunciado["id"] == admin["id"] or eh_admin(denunciado):
+                raise HTTPException(status_code=400, detail="Não dá para suspender uma conta de moderação.")
+            conexao.execute(
+                "UPDATE usuarios SET suspenso_em = CURRENT_TIMESTAMP WHERE id = ? AND suspenso_em IS NULL",
+                (denunciado["id"],),
+            )
+            conexao.execute("DELETE FROM sessoes WHERE usuario_id = ?", (denunciado["id"],))
+            conexao.execute(
+                """
+                UPDATE denuncias SET status = 'resolvida', decisao = 'suspensa', resolvida_em = CURRENT_TIMESTAMP
+                WHERE para_id = ? AND status = 'aberta' AND id != ?
+                """,
+                (denunciado["id"], denuncia_id),
+            )
+
+        conexao.execute(
+            """
+            UPDATE denuncias SET status = 'resolvida', decisao = ?, nota = ?, resolvida_em = CURRENT_TIMESTAMP
+            WHERE id = ?
+            """,
+            (DECISOES[dados.acao], nota or None, denuncia_id),
+        )
+
+    if suspender:
+        await tirar_do_ar(denunciado["id"])
+    return {"ok": True}
+
+
+@app.get("/moderacao/suspensos")
+def listar_suspensos(admin=Depends(admin_logado)):
+    with conectar() as conexao:
+        linhas = conexao.execute(
+            "SELECT id FROM usuarios WHERE suspenso_em IS NOT NULL ORDER BY suspenso_em DESC"
+        ).fetchall()
+        return [pessoa_na_moderacao(conexao, linha["id"]) for linha in linhas]
+
+
+@app.post("/moderacao/usuarios/{usuario_id}/reativar")
+def reativar_conta(usuario_id: int, admin=Depends(admin_logado)):
+    with conectar() as conexao:
+        cursor = conexao.execute(
+            "UPDATE usuarios SET suspenso_em = NULL WHERE id = ? AND suspenso_em IS NOT NULL", (usuario_id,)
+        )
+        if cursor.rowcount == 0:
+            raise HTTPException(status_code=404, detail="Conta suspensa não encontrada")
+    return {"ok": True}
+
+
 @app.websocket("/ws")
 async def canal_em_tempo_real(websocket: WebSocket, token: str = ""):
     usuario = usuario_pelo_token(token)
-    if not usuario:
+    if not usuario or usuario["suspenso_em"]:
         await websocket.close(code=1008)
         return
 
