@@ -42,7 +42,7 @@ def criar_perfis_teste(avisar=print):
                     (usuario_id, genero),
                 )
 
-            candidatos = []
+            candidatos: list[int] = []
             for genero in generos:
                 linhas = conexao.execute(
                     """

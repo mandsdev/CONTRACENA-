@@ -1,4 +1,5 @@
 import asyncio
+import contextlib
 import hashlib
 import os
 import html
@@ -6,12 +7,12 @@ import base64
 import json
 import re
 import secrets
-import random
 import threading
 import time
 import math
 import urllib.parse
 from datetime import datetime, timezone
+from typing import Annotated, Any
 from pathlib import Path
 
 import httpx
@@ -87,8 +88,8 @@ if chave_configurada():
     elif int(ler_configuracao("versao_do_catalogo", "1")) < VERSAO_DO_CATALOGO:
         threading.Thread(target=completar_banco, daemon=True).start()
 
-cache = {"filmes": [], "atualizado_em": 0.0}
-cache_detalhes = {}
+cache: dict[str, Any] = {"filmes": [], "atualizado_em": 0.0}
+cache_detalhes: dict[int, Any] = {}
 
 
 SELECT_TITULOS = """
@@ -133,15 +134,15 @@ def buscar_em_alta():
             ids.append(
                 salvar_titulo(
                     conexao,
-                    filme["id"],
-                    "filme",
-                    filme["title"],
-                    filme.get("overview") or "",
-                    IMAGEM_URL + filme["poster_path"],
-                    filme.get("release_date"),
-                    filme.get("vote_average"),
-                    filme.get("popularity"),
-                    filme.get("genre_ids", []),
+                    tmdb_id=filme["id"],
+                    tipo="filme",
+                    titulo=filme["title"],
+                    sinopse=filme.get("overview") or "",
+                    poster=IMAGEM_URL + filme["poster_path"],
+                    lancamento=filme.get("release_date"),
+                    nota=filme.get("vote_average"),
+                    popularidade=filme.get("popularity"),
+                    genero_ids=filme.get("genre_ids", []),
                 )
             )
         return buscar_titulos_por_id(conexao, ids)
@@ -170,7 +171,7 @@ def top5():
             cache["atualizado_em"] = time.time()
         except httpx.HTTPError:
             if not cache["filmes"]:
-                raise HTTPException(status_code=502, detail="Não consegui falar com o TMDB")
+                raise HTTPException(status_code=502, detail="Não consegui falar com o TMDB") from None
 
     return cache["filmes"][:5]
 
@@ -234,7 +235,7 @@ def listar_filmes(
     limite: int = 20,
 ):
     condicoes = []
-    valores = []
+    valores: list[str | int] = []
 
     if genero:
         condicoes.append(
@@ -300,7 +301,7 @@ def detalhes_filme(titulo_id: int):
             append_to_response=("credits" if e_filme else "aggregate_credits") + ",watch/providers",
         )
     except httpx.HTTPError:
-        raise HTTPException(status_code=502, detail="Não consegui falar com o TMDB")
+        raise HTTPException(status_code=502, detail="Não consegui falar com o TMDB") from None
 
     creditos = dados.get("credits" if e_filme else "aggregate_credits", {})
     elenco = []
@@ -467,7 +468,7 @@ def mensagem_de_conta_suspensa():
     return f"Sua conta foi suspensa por desrespeitar os Termos de uso. Se acha que foi engano, escreva para {EMAIL_DO_SUPORTE}."
 
 
-def usuario_logado(authorization: str | None = Header(default=None)):
+def usuario_logado(authorization: Annotated[str | None, Header()] = None):
     if not authorization or not authorization.startswith("Bearer "):
         raise HTTPException(status_code=401, detail="Faça login para continuar")
     usuario = usuario_pelo_token(authorization.removeprefix("Bearer ").strip())
@@ -501,12 +502,15 @@ def tentativas_demais(email):
 
 def anotar_tentativa_errada(email):
     with trava_das_tentativas:
-        tentativas_erradas[email] = tentativas_recentes(email) + [time.time()]
+        tentativas_erradas[email] = [*tentativas_recentes(email), time.time()]
 
 
 def limpar_tentativas(email):
     with trava_das_tentativas:
         tentativas_erradas.pop(email, None)
+
+
+UsuarioLogado = Annotated[dict, Depends(usuario_logado)]
 
 
 @app.post("/cadastro")
@@ -671,13 +675,13 @@ def entrar(dados: DadosLogin):
 
 
 @app.get("/eu")
-def quem_sou_eu(usuario=Depends(usuario_logado)):
+def quem_sou_eu(usuario: UsuarioLogado):
     with conectar() as conexao:
         return usuario_para_site(conexao, usuario)
 
 
 @app.post("/sair")
-def sair(usuario=Depends(usuario_logado), authorization: str | None = Header(default=None)):
+def sair(usuario: UsuarioLogado, authorization: Annotated[str | None, Header()] = None):
     token = (authorization or "").removeprefix("Bearer ").strip()
     with conectar() as conexao:
         conexao.execute("DELETE FROM sessoes WHERE token = ?", (token,))
@@ -689,7 +693,7 @@ class ConfirmacaoDeSenha(BaseModel):
 
 
 @app.delete("/eu")
-async def excluir_conta(dados: ConfirmacaoDeSenha, usuario=Depends(usuario_logado)):
+async def excluir_conta(dados: ConfirmacaoDeSenha, usuario: UsuarioLogado):
     if not conferir_senha(dados.senha, usuario["senha_hash"]):
         raise HTTPException(status_code=401, detail="Senha incorreta.")
     with conectar() as conexao:
@@ -697,10 +701,8 @@ async def excluir_conta(dados: ConfirmacaoDeSenha, usuario=Depends(usuario_logad
     apagar_arquivo_de_imagem(usuario["foto"])
     apagar_arquivo_de_imagem(usuario["banner"])
     for websocket in list(conexoes_abertas.pop(usuario["id"], set())):
-        try:
+        with contextlib.suppress(Exception):
             await websocket.close()
-        except Exception:
-            pass
     return {"ok": True}
 
 
@@ -731,7 +733,7 @@ def apagar_arquivo_de_imagem(nome_do_arquivo):
 
 
 @app.put("/eu/perfil")
-def atualizar_perfil(dados: DadosDoPerfil, usuario=Depends(usuario_logado)):
+def atualizar_perfil(dados: DadosDoPerfil, usuario: UsuarioLogado):
     campos = {
         "nome": dados.nome.strip(),
         "bio": dados.bio.strip(),
@@ -768,7 +770,7 @@ def atualizar_perfil(dados: DadosDoPerfil, usuario=Depends(usuario_logado)):
 
 
 @app.post("/eu/imagem/{tipo}")
-def enviar_imagem(tipo: str, dados: NovaImagem, usuario=Depends(usuario_logado)):
+def enviar_imagem(tipo: str, dados: NovaImagem, usuario: UsuarioLogado):
     if tipo not in TIPOS_DE_IMAGEM:
         raise HTTPException(status_code=404, detail="Tipo de imagem desconhecido.")
 
@@ -778,7 +780,7 @@ def enviar_imagem(tipo: str, dados: NovaImagem, usuario=Depends(usuario_logado))
     try:
         conteudo = base64.b64decode(dados.imagem[len(prefixo):], validate=True)
     except ValueError:
-        raise HTTPException(status_code=400, detail="Imagem inválida.")
+        raise HTTPException(status_code=400, detail="Imagem inválida.") from None
 
     if len(conteudo) > TAMANHO_MAXIMO_DA_IMAGEM:
         raise HTTPException(status_code=400, detail="A imagem pode ter no máximo 2 MB.")
@@ -799,7 +801,7 @@ def enviar_imagem(tipo: str, dados: NovaImagem, usuario=Depends(usuario_logado))
 
 
 @app.delete("/eu/imagem/{tipo}")
-def remover_imagem(tipo: str, usuario=Depends(usuario_logado)):
+def remover_imagem(tipo: str, usuario: UsuarioLogado):
     if tipo not in TIPOS_DE_IMAGEM:
         raise HTTPException(status_code=404, detail="Tipo de imagem desconhecido.")
     with conectar() as conexao:
@@ -825,7 +827,7 @@ def mostrar_imagem(nome_do_arquivo: str):
 
 
 @app.get("/eu/dados")
-def baixar_meus_dados(usuario=Depends(usuario_logado)):
+def baixar_meus_dados(usuario: UsuarioLogado):
     uid = usuario["id"]
     with conectar() as conexao:
         def linhas(sql, *valores):
@@ -848,7 +850,7 @@ def baixar_meus_dados(usuario=Depends(usuario_logado)):
                 "banner": caminho_da_imagem(usuario["banner"]),
                 "destaques": [t["title"] for t in buscar_titulos_por_id(conexao, ler_destaques(usuario))],
             },
-            "generosEscolhidos": [l["genero"] for l in linhas("SELECT genero FROM usuario_generos WHERE usuario_id = ?", uid)],
+            "generosEscolhidos": [linha["genero"] for linha in linhas("SELECT genero FROM usuario_generos WHERE usuario_id = ?", uid)],
             "favoritos": linhas(
                 """
                 SELECT t.titulo, t.tipo, f.criado_em AS favoritadoEm FROM favoritos f
@@ -905,7 +907,7 @@ def baixar_meus_dados(usuario=Depends(usuario_logado)):
 
 
 @app.get("/perfis/{outro_id}")
-def ver_perfil(outro_id: int, usuario=Depends(usuario_logado)):
+def ver_perfil(outro_id: int, usuario: UsuarioLogado):
     with conectar() as conexao:
         outro = conexao.execute("SELECT * FROM usuarios WHERE id = ?", (outro_id,)).fetchone()
         if not outro or outro_id in ids_bloqueados(conexao, usuario["id"]):
@@ -916,7 +918,7 @@ def ver_perfil(outro_id: int, usuario=Depends(usuario_logado)):
 
 
 @app.get("/favoritos")
-def listar_favoritos(usuario=Depends(usuario_logado)):
+def listar_favoritos(usuario: UsuarioLogado):
     with conectar() as conexao:
         linhas = conexao.execute(
             SELECT_TITULOS
@@ -932,7 +934,7 @@ def listar_favoritos(usuario=Depends(usuario_logado)):
 
 
 @app.post("/favoritos/{titulo_id}")
-def favoritar(titulo_id: int, usuario=Depends(usuario_logado)):
+def favoritar(titulo_id: int, usuario: UsuarioLogado):
     with conectar() as conexao:
         if not conexao.execute("SELECT 1 FROM titulos WHERE id = ?", (titulo_id,)).fetchone():
             raise HTTPException(status_code=404, detail="Título não encontrado")
@@ -944,7 +946,7 @@ def favoritar(titulo_id: int, usuario=Depends(usuario_logado)):
 
 
 @app.delete("/favoritos/{titulo_id}")
-def desfavoritar(titulo_id: int, usuario=Depends(usuario_logado)):
+def desfavoritar(titulo_id: int, usuario: UsuarioLogado):
     with conectar() as conexao:
         conexao.execute(
             "DELETE FROM favoritos WHERE usuario_id = ? AND titulo_id = ?",
@@ -954,17 +956,17 @@ def desfavoritar(titulo_id: int, usuario=Depends(usuario_logado)):
 
 
 @app.get("/matches")
-def listar_matches(usuario=Depends(usuario_logado)):
+def listar_matches(usuario: UsuarioLogado):
     with conectar() as conexao:
-        favoritos = {}
+        favoritos: dict[int, set[int]] = {}
         for linha in conexao.execute("SELECT usuario_id, titulo_id FROM favoritos"):
             favoritos.setdefault(linha["usuario_id"], set()).add(linha["titulo_id"])
 
-        generos_escolhidos = {}
+        generos_escolhidos: dict[int, list[str]] = {}
         for linha in conexao.execute("SELECT usuario_id, genero FROM usuario_generos"):
             generos_escolhidos.setdefault(linha["usuario_id"], []).append(linha["genero"])
 
-        generos_dos_titulos = {}
+        generos_dos_titulos: dict[int, list[str]] = {}
         for linha in conexao.execute(
             "SELECT tg.titulo_id, g.nome FROM titulo_generos tg JOIN generos g ON g.id = tg.genero_id"
         ):
@@ -1027,7 +1029,7 @@ def listar_matches(usuario=Depends(usuario_logado)):
 
 
 @app.post("/matches/{outro_id}")
-def dar_match(outro_id: int, usuario=Depends(usuario_logado)):
+def dar_match(outro_id: int, usuario: UsuarioLogado):
     if outro_id == usuario["id"]:
         raise HTTPException(status_code=400, detail="Você não pode dar match em você mesma.")
 
@@ -1053,7 +1055,7 @@ def dar_match(outro_id: int, usuario=Depends(usuario_logado)):
 
 
 @app.delete("/matches/{outro_id}")
-def desfazer_match(outro_id: int, usuario=Depends(usuario_logado)):
+def desfazer_match(outro_id: int, usuario: UsuarioLogado):
     with conectar() as conexao:
         conexao.execute(
             "DELETE FROM curtidas WHERE de_id = ? AND para_id = ?", (usuario["id"], outro_id)
@@ -1159,12 +1161,12 @@ async def responder_como_perfil_de_teste(perfil_id, usuario_id):
     opcoes = list(RESPOSTAS_DE_TESTE)
     if em_comum:
         opcoes.append(f"Vi que você também gosta de {em_comum['titulo']}! O que achou?")
-    linha = salvar_mensagem(perfil_id, usuario_id, random.choice(opcoes))
+    linha = salvar_mensagem(perfil_id, usuario_id, secrets.choice(opcoes))
     await entregar(linha)
 
 
 @app.get("/conversas")
-def listar_conversas(usuario=Depends(usuario_logado)):
+def listar_conversas(usuario: UsuarioLogado):
     with conectar() as conexao:
         pessoas = conexao.execute(
             """
@@ -1224,7 +1226,7 @@ def listar_conversas(usuario=Depends(usuario_logado)):
 
 
 @app.get("/conversas/{outro_id}")
-def ler_conversa(outro_id: int, usuario=Depends(usuario_logado)):
+def ler_conversa(outro_id: int, usuario: UsuarioLogado):
     with conectar() as conexao:
         if not tem_match(conexao, usuario["id"], outro_id):
             raise HTTPException(status_code=403, detail="Vocês precisam dar match para conversar.")
@@ -1240,7 +1242,7 @@ def ler_conversa(outro_id: int, usuario=Depends(usuario_logado)):
 
 
 @app.post("/conversas/{outro_id}")
-async def enviar_mensagem(outro_id: int, dados: NovaMensagem, usuario=Depends(usuario_logado)):
+async def enviar_mensagem(outro_id: int, dados: NovaMensagem, usuario: UsuarioLogado):
     texto = dados.texto.strip()
     if not texto:
         raise HTTPException(status_code=400, detail="Escreva alguma coisa antes de enviar.")
@@ -1296,7 +1298,7 @@ def pessoa_existe(conexao, outro_id, usuario_id):
 
 
 @app.get("/bloqueios")
-def listar_bloqueios(usuario=Depends(usuario_logado)):
+def listar_bloqueios(usuario: UsuarioLogado):
     with conectar() as conexao:
         linhas = conexao.execute(
             """
@@ -1307,11 +1309,11 @@ def listar_bloqueios(usuario=Depends(usuario_logado)):
             """,
             (usuario["id"],),
         ).fetchall()
-    return [{"id": l["id"], "nome": l["nome"], "criadoEm": l["criado_em"]} for l in linhas]
+    return [{"id": linha["id"], "nome": linha["nome"], "criadoEm": linha["criado_em"]} for linha in linhas]
 
 
 @app.post("/bloqueios/{outro_id}")
-def bloquear(outro_id: int, usuario=Depends(usuario_logado)):
+def bloquear(outro_id: int, usuario: UsuarioLogado):
     with conectar() as conexao:
         pessoa_existe(conexao, outro_id, usuario["id"])
         bloquear_no_banco(conexao, usuario["id"], outro_id)
@@ -1319,7 +1321,7 @@ def bloquear(outro_id: int, usuario=Depends(usuario_logado)):
 
 
 @app.delete("/bloqueios/{outro_id}")
-def desbloquear(outro_id: int, usuario=Depends(usuario_logado)):
+def desbloquear(outro_id: int, usuario: UsuarioLogado):
     with conectar() as conexao:
         conexao.execute(
             "DELETE FROM bloqueios WHERE de_id = ? AND para_id = ?", (usuario["id"], outro_id)
@@ -1328,7 +1330,7 @@ def desbloquear(outro_id: int, usuario=Depends(usuario_logado)):
 
 
 @app.post("/denuncias/{outro_id}")
-def denunciar(outro_id: int, dados: NovaDenuncia, usuario=Depends(usuario_logado)):
+def denunciar(outro_id: int, dados: NovaDenuncia, usuario: UsuarioLogado):
     if dados.motivo not in MOTIVOS_DE_DENUNCIA:
         raise HTTPException(status_code=400, detail="Escolha um motivo para a denúncia.")
     detalhes = dados.detalhes.strip()
@@ -1362,7 +1364,7 @@ def idade_em_dias(criado_em, agora):
 def em_alta_no_contracena(limite: int = 20):
     limite = max(1, min(limite, 50))
     agora = datetime.now(timezone.utc)
-    pontos = {}
+    pontos: dict[int, float] = {}
     with conectar() as conexao:
         for linha in conexao.execute("SELECT titulo_id, criado_em FROM favoritos"):
             peso = 0.5 ** (idade_em_dias(linha["criado_em"], agora) / MEIA_VIDA_EM_DIAS)
@@ -1574,7 +1576,7 @@ def buscar_sala(conexao, sala_id, usuario):
 
 
 @app.post("/salas")
-async def nova_sala(dados: NovaSala, usuario=Depends(usuario_logado)):
+async def nova_sala(dados: NovaSala, usuario: UsuarioLogado):
     lido = ler_link_de_video(dados.link)
     if not lido:
         raise HTTPException(
@@ -1591,7 +1593,7 @@ async def nova_sala(dados: NovaSala, usuario=Depends(usuario_logado)):
 
 
 @app.post("/salas/trailer/{titulo_id}")
-async def sala_do_trailer(titulo_id: int, usuario=Depends(usuario_logado)):
+async def sala_do_trailer(titulo_id: int, usuario: UsuarioLogado):
     with conectar() as conexao:
         titulo = conexao.execute("SELECT * FROM titulos WHERE id = ?", (titulo_id,)).fetchone()
     if not titulo:
@@ -1616,7 +1618,7 @@ async def sala_do_trailer(titulo_id: int, usuario=Depends(usuario_logado)):
 
 
 @app.get("/salas")
-def listar_salas(usuario=Depends(usuario_logado)):
+def listar_salas(usuario: UsuarioLogado):
     limite = datetime.fromtimestamp(time.time() - DURACAO_DA_SALA, timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
     with conectar() as conexao:
         salas = conexao.execute(
@@ -1628,7 +1630,7 @@ def listar_salas(usuario=Depends(usuario_logado)):
 
 
 @app.get("/salas/{sala_id}")
-def abrir_sala(sala_id: str, usuario=Depends(usuario_logado)):
+def abrir_sala(sala_id: str, usuario: UsuarioLogado):
     with conectar() as conexao:
         sala = buscar_sala(conexao, sala_id, usuario)
         mensagens = conexao.execute(
@@ -1644,7 +1646,7 @@ def abrir_sala(sala_id: str, usuario=Depends(usuario_logado)):
 
 
 @app.delete("/salas/{sala_id}")
-async def encerrar_sala(sala_id: str, usuario=Depends(usuario_logado)):
+async def encerrar_sala(sala_id: str, usuario: UsuarioLogado):
     with conectar() as conexao:
         sala = buscar_sala(conexao, sala_id, usuario)
         if sala["dono_id"] != usuario["id"]:
@@ -1655,7 +1657,7 @@ async def encerrar_sala(sala_id: str, usuario=Depends(usuario_logado)):
 
 
 @app.post("/salas/{sala_id}/mensagens")
-async def mensagem_na_sala(sala_id: str, dados: NovaMensagemDaSala, usuario=Depends(usuario_logado)):
+async def mensagem_na_sala(sala_id: str, dados: NovaMensagemDaSala, usuario: UsuarioLogado):
     texto = dados.texto.strip()
     if not texto:
         raise HTTPException(status_code=400, detail="Escreva alguma coisa antes de enviar.")
@@ -1743,10 +1745,13 @@ class DecisaoDeModeracao(BaseModel):
     nota: str = ""
 
 
-def admin_logado(usuario=Depends(usuario_logado)):
+def admin_logado(usuario: UsuarioLogado):
     if not eh_admin(usuario):
         raise HTTPException(status_code=404, detail="Página não encontrada")
     return usuario
+
+
+AdminLogado = Annotated[dict, Depends(admin_logado)]
 
 
 def pessoa_na_moderacao(conexao, usuario_id):
@@ -1807,10 +1812,8 @@ def denuncia_para_moderacao(conexao, denuncia):
 
 async def tirar_do_ar(usuario_id):
     for websocket in list(conexoes_abertas.pop(usuario_id, set())):
-        try:
+        with contextlib.suppress(Exception):
             await websocket.close()
-        except Exception:
-            pass
     for sala_id, quem in list(presencas.items()):
         for websocket, pessoa in list(quem.items()):
             if pessoa["id"] == usuario_id:
@@ -1824,7 +1827,7 @@ async def tirar_do_ar(usuario_id):
 
 
 @app.get("/moderacao/denuncias")
-def listar_denuncias(status: str = "aberta", admin=Depends(admin_logado)):
+def listar_denuncias(admin: AdminLogado, status: str = "aberta"):
     if status not in ("aberta", "resolvida"):
         status = "aberta"
     ordem = "d.criado_em ASC" if status == "aberta" else "d.resolvida_em DESC"
@@ -1840,7 +1843,7 @@ def listar_denuncias(status: str = "aberta", admin=Depends(admin_logado)):
 
 
 @app.post("/moderacao/denuncias/{denuncia_id}")
-async def decidir_denuncia(denuncia_id: int, dados: DecisaoDeModeracao, admin=Depends(admin_logado)):
+async def decidir_denuncia(denuncia_id: int, dados: DecisaoDeModeracao, admin: AdminLogado):
     if dados.acao not in DECISOES:
         raise HTTPException(status_code=400, detail="Escolha arquivar ou suspender.")
     nota = dados.nota.strip()
@@ -1860,6 +1863,8 @@ async def decidir_denuncia(denuncia_id: int, dados: DecisaoDeModeracao, admin=De
             if denuncia["para_id"] is None:
                 raise HTTPException(status_code=400, detail="Essa conta não existe mais.")
             denunciado = conexao.execute("SELECT * FROM usuarios WHERE id = ?", (denuncia["para_id"],)).fetchone()
+            if not denunciado:
+                raise HTTPException(status_code=400, detail="Essa conta não existe mais.")
             if denunciado["id"] == admin["id"] or eh_admin(denunciado):
                 raise HTTPException(status_code=400, detail="Não dá para suspender uma conta de moderação.")
             conexao.execute(
@@ -1883,13 +1888,13 @@ async def decidir_denuncia(denuncia_id: int, dados: DecisaoDeModeracao, admin=De
             (DECISOES[dados.acao], nota or None, denuncia_id),
         )
 
-    if suspender:
+    if suspender and denunciado is not None:
         await tirar_do_ar(denunciado["id"])
     return {"ok": True}
 
 
 @app.get("/moderacao/suspensos")
-def listar_suspensos(admin=Depends(admin_logado)):
+def listar_suspensos(admin: AdminLogado):
     with conectar() as conexao:
         linhas = conexao.execute(
             "SELECT id FROM usuarios WHERE suspenso_em IS NOT NULL ORDER BY suspenso_em DESC"
@@ -1898,7 +1903,7 @@ def listar_suspensos(admin=Depends(admin_logado)):
 
 
 @app.post("/moderacao/usuarios/{usuario_id}/reativar")
-def reativar_conta(usuario_id: int, admin=Depends(admin_logado)):
+def reativar_conta(usuario_id: int, admin: AdminLogado):
     with conectar() as conexao:
         cursor = conexao.execute(
             "UPDATE usuarios SET suspenso_em = NULL WHERE id = ? AND suspenso_em IS NOT NULL", (usuario_id,)

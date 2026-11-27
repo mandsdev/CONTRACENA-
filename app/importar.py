@@ -50,15 +50,15 @@ def salvar_do_tmdb(conexao, item, tipo, exigir_sinopse=True):
 
     return salvar_titulo(
         conexao,
-        item["id"],
-        tipo,
-        item.get("title") or item.get("name"),
-        item.get("overview") or "",
-        IMAGEM_URL + item["poster_path"],
-        item.get("release_date") or item.get("first_air_date"),
-        item.get("vote_average"),
-        item.get("popularity"),
-        genero_ids,
+        tmdb_id=item["id"],
+        tipo=tipo,
+        titulo=item.get("title") or item.get("name"),
+        sinopse=item.get("overview") or "",
+        poster=IMAGEM_URL + item["poster_path"],
+        lancamento=item.get("release_date") or item.get("first_air_date"),
+        nota=item.get("vote_average"),
+        popularidade=item.get("popularity"),
+        genero_ids=genero_ids,
     )
 
 

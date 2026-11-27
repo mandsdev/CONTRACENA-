@@ -1,15 +1,25 @@
 import sqlite3
+from contextlib import contextmanager
 from pathlib import Path
 
 CAMINHO_BANCO = Path(__file__).resolve().parent.parent / "data" / "contracena.db"
 
 
+@contextmanager
 def conectar():
     CAMINHO_BANCO.parent.mkdir(exist_ok=True)
     conexao = sqlite3.connect(CAMINHO_BANCO, timeout=30)
     conexao.row_factory = sqlite3.Row
     conexao.execute("PRAGMA foreign_keys = ON")
-    return conexao
+    conexao.execute("PRAGMA busy_timeout = 30000")
+    try:
+        yield conexao
+        conexao.commit()
+    except BaseException:
+        conexao.rollback()
+        raise
+    finally:
+        conexao.close()
 
 
 def criar_tabelas():
@@ -140,6 +150,29 @@ def criar_tabelas():
             """
         )
         adicionar_colunas_que_faltam(conexao)
+        criar_indices(conexao)
+        conexao.commit()
+        conexao.execute("PRAGMA journal_mode = WAL")
+
+
+INDICES = [
+    "CREATE INDEX IF NOT EXISTS favoritos_titulo ON favoritos (titulo_id)",
+    "CREATE INDEX IF NOT EXISTS curtidas_para ON curtidas (para_id)",
+    "CREATE INDEX IF NOT EXISTS mensagens_para ON mensagens (para_id, de_id)",
+    "CREATE INDEX IF NOT EXISTS sessoes_usuario ON sessoes (usuario_id)",
+    "CREATE INDEX IF NOT EXISTS salas_dono ON salas (dono_id, ativa)",
+    "CREATE INDEX IF NOT EXISTS salas_ativas ON salas (ativa, criado_em)",
+    "CREATE INDEX IF NOT EXISTS denuncias_para ON denuncias (para_id, status)",
+    "CREATE INDEX IF NOT EXISTS titulo_generos_genero ON titulo_generos (genero_id)",
+    "CREATE INDEX IF NOT EXISTS titulos_popularidade ON titulos (popularidade)",
+    "CREATE INDEX IF NOT EXISTS bloqueios_para ON bloqueios (para_id)",
+    "CREATE INDEX IF NOT EXISTS redefinicoes_usuario ON redefinicoes_de_senha (usuario_id, criado_em)",
+]
+
+
+def criar_indices(conexao):
+    for comando in INDICES:
+        conexao.execute(comando)
 
 
 COLUNAS_NOVAS_DE_USUARIOS = {
@@ -173,7 +206,9 @@ def adicionar_colunas_que_faltam(conexao):
                 conexao.execute(f"ALTER TABLE {tabela} ADD COLUMN {coluna} {definicao}")
 
 
-def salvar_titulo(conexao, tmdb_id, tipo, titulo, sinopse, poster, lancamento, nota, popularidade, genero_ids):
+def salvar_titulo(
+    conexao, *, tmdb_id, tipo, titulo, sinopse, poster, lancamento, nota, popularidade, genero_ids
+):
     conexao.execute(
         """
         INSERT INTO titulos (tmdb_id, tipo, titulo, sinopse, poster, lancamento, nota, popularidade)
