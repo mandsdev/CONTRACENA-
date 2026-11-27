@@ -1,0 +1,1572 @@
+import asyncio
+import base64
+import json
+import re
+import secrets
+import random
+import threading
+import time
+import math
+import urllib.parse
+from datetime import datetime, timezone
+from pathlib import Path
+
+import httpx
+from fastapi import Depends, FastAPI, Header, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, Response
+from pydantic import BaseModel
+
+from app.database import (
+    conectar,
+    contar_titulos,
+    criar_tabelas,
+    ler_configuracao,
+    salvar_configuracao,
+    salvar_titulo,
+)
+from app.importar import VERSAO_DO_CATALOGO, atualizar_catalogo, importar_tudo, salvar_do_tmdb
+from app.match import calcular_sintonia, perfil_de_generos
+from app.perfis_teste import criar_perfis_teste
+from app.seguranca import conferir_senha, gerar_hash, novo_token
+from app.tmdb import IMAGEM_URL, chave_configurada, pedir
+
+UM_DIA = 60 * 60 * 24
+FOTO_URL = "https://image.tmdb.org/t/p/w185"
+GENEROS_ESCONDIDOS = ("Cinema TV",)
+
+app = FastAPI(title="Contracena API")
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origin_regex=r"http://(localhost|127\.0\.0\.1)(:\d+)?",
+    allow_methods=["GET", "POST", "PUT", "DELETE"],
+    allow_headers=["*"],
+)
+
+criar_tabelas()
+
+estado = {"importando": False}
+
+
+def preparar_banco():
+    estado["importando"] = True
+    try:
+        importar_tudo()
+        criar_perfis_teste()
+        salvar_configuracao("versao_do_catalogo", VERSAO_DO_CATALOGO)
+    finally:
+        estado["importando"] = False
+
+
+def completar_banco():
+    estado["importando"] = True
+    try:
+        atualizar_catalogo()
+        salvar_configuracao("versao_do_catalogo", VERSAO_DO_CATALOGO)
+    except Exception as erro:
+        print("Não consegui atualizar o catálogo agora:", erro)
+    finally:
+        estado["importando"] = False
+
+
+if chave_configurada():
+    if contar_titulos() == 0:
+        threading.Thread(target=preparar_banco, daemon=True).start()
+    elif int(ler_configuracao("versao_do_catalogo", "1")) < VERSAO_DO_CATALOGO:
+        threading.Thread(target=completar_banco, daemon=True).start()
+
+cache = {"filmes": [], "atualizado_em": 0.0}
+cache_detalhes = {}
+
+
+SELECT_TITULOS = """
+    SELECT t.*, GROUP_CONCAT(g.nome) AS generos
+    FROM titulos t
+    LEFT JOIN titulo_generos tg ON tg.titulo_id = t.id
+    LEFT JOIN generos g ON g.id = tg.genero_id
+"""
+
+
+def titulo_para_site(linha):
+    return {
+        "id": linha["id"],
+        "type": linha["tipo"],
+        "title": linha["titulo"],
+        "description": linha["sinopse"] or "",
+        "posterUrl": linha["poster"],
+        "genres": linha["generos"].split(",") if linha["generos"] else [],
+        "rating": linha["nota"],
+        "year": (linha["lancamento"] or "")[:4],
+    }
+
+
+def buscar_titulos_por_id(conexao, ids):
+    if not ids:
+        return []
+    marcadores = ",".join("?" for _ in ids)
+    linhas = conexao.execute(
+        SELECT_TITULOS + f" WHERE t.id IN ({marcadores}) GROUP BY t.id", list(ids)
+    ).fetchall()
+    por_id = {linha["id"]: titulo_para_site(linha) for linha in linhas}
+    return [por_id[i] for i in ids if i in por_id]
+
+
+def buscar_em_alta():
+    resultados = pedir("/trending/movie/week")["results"]
+    ids = []
+    with conectar() as conexao:
+        for filme in resultados:
+            if not filme.get("poster_path"):
+                continue
+            ids.append(
+                salvar_titulo(
+                    conexao,
+                    filme["id"],
+                    "filme",
+                    filme["title"],
+                    filme.get("overview") or "",
+                    IMAGEM_URL + filme["poster_path"],
+                    filme.get("release_date"),
+                    filme.get("vote_average"),
+                    filme.get("popularity"),
+                    filme.get("genre_ids", []),
+                )
+            )
+        return buscar_titulos_por_id(conexao, ids)
+
+
+@app.get("/")
+def inicio():
+    return {"mensagem": "API do Contracena funcionando"}
+
+
+@app.get("/status")
+def status():
+    return {"importando": estado["importando"], "titulos": contar_titulos()}
+
+
+@app.get("/top5")
+def top5():
+    if not chave_configurada():
+        raise HTTPException(status_code=500, detail="Coloque a sua chave do TMDB no arquivo .env")
+
+    passou = time.time() - cache["atualizado_em"]
+
+    if not cache["filmes"] or passou > UM_DIA:
+        try:
+            cache["filmes"] = buscar_em_alta()
+            cache["atualizado_em"] = time.time()
+        except httpx.HTTPError:
+            if not cache["filmes"]:
+                raise HTTPException(status_code=502, detail="Não consegui falar com o TMDB")
+
+    return cache["filmes"][:5]
+
+
+@app.get("/generos")
+def listar_generos():
+    marcadores = ",".join("?" for _ in GENEROS_ESCONDIDOS)
+    with conectar() as conexao:
+        linhas = conexao.execute(
+            f"""
+            SELECT g.nome, COUNT(tg.titulo_id) AS quantidade
+            FROM generos g
+            JOIN titulo_generos tg ON tg.genero_id = g.id
+            WHERE g.nome NOT IN ({marcadores})
+            GROUP BY g.id
+            HAVING quantidade >= 5
+            ORDER BY quantidade DESC
+            """,
+            GENEROS_ESCONDIDOS,
+        ).fetchall()
+    return [linha["nome"] for linha in linhas]
+
+
+TEMPO_DO_CACHE_DE_BUSCA = 60 * 60
+cache_de_busca: dict[str, tuple[float, list[int]]] = {}
+
+
+def buscar_no_tmdb(termo):
+    chave = termo.lower()
+    guardado = cache_de_busca.get(chave)
+    if guardado and time.time() - guardado[0] < TEMPO_DO_CACHE_DE_BUSCA:
+        return guardado[1]
+    if not chave_configurada():
+        return []
+
+    try:
+        resultados = pedir("/search/multi", query=termo, include_adult="false")["results"]
+    except Exception:
+        return []
+
+    ids = []
+    with conectar() as conexao:
+        for item in resultados:
+            tipo = {"movie": "filme", "tv": "serie"}.get(item.get("media_type"))
+            if not tipo:
+                continue
+            titulo_id = salvar_do_tmdb(conexao, item, tipo, exigir_sinopse=False)
+            if titulo_id:
+                ids.append(titulo_id)
+
+    cache_de_busca[chave] = (time.time(), ids)
+    return ids
+
+
+@app.get("/filmes")
+def listar_filmes(
+    genero: str | None = None,
+    busca: str | None = None,
+    tipo: str | None = None,
+    ordem: str = "popularidade",
+    limite: int = 20,
+):
+    condicoes = []
+    valores = []
+
+    if genero:
+        condicoes.append(
+            """t.id IN (
+                SELECT tg2.titulo_id FROM titulo_generos tg2
+                JOIN generos g2 ON g2.id = tg2.genero_id
+                WHERE g2.nome = ?
+            )"""
+        )
+        valores.append(genero)
+
+    busca = (busca or "").strip()
+    encontrados_no_tmdb = buscar_no_tmdb(busca) if len(busca) >= 2 else []
+
+    if busca:
+        if encontrados_no_tmdb:
+            marcadores = ",".join("?" for _ in encontrados_no_tmdb)
+            condicoes.append(f"(t.titulo LIKE ? OR t.id IN ({marcadores}))")
+            valores.extend([f"%{busca}%", *encontrados_no_tmdb])
+        else:
+            condicoes.append("t.titulo LIKE ?")
+            valores.append(f"%{busca}%")
+
+    if tipo in ("filme", "serie"):
+        condicoes.append("t.tipo = ?")
+        valores.append(tipo)
+
+    sql = SELECT_TITULOS
+    if condicoes:
+        sql += " WHERE " + " AND ".join(condicoes)
+
+    colunas = {"nota": "t.nota", "recentes": "t.lancamento"}
+    coluna = colunas.get(ordem, "t.popularidade")
+    sql += f" GROUP BY t.id ORDER BY {coluna} DESC LIMIT ?"
+    valores.append(min(limite, 100))
+
+    with conectar() as conexao:
+        linhas = conexao.execute(sql, valores).fetchall()
+
+    return [titulo_para_site(linha) for linha in linhas]
+
+
+@app.get("/filmes/{titulo_id}")
+def detalhes_filme(titulo_id: int):
+    if titulo_id in cache_detalhes:
+        return cache_detalhes[titulo_id]
+
+    with conectar() as conexao:
+        linha = conexao.execute(
+            SELECT_TITULOS + " WHERE t.id = ? GROUP BY t.id", (titulo_id,)
+        ).fetchone()
+    if not linha:
+        raise HTTPException(status_code=404, detail="Título não encontrado")
+
+    if not chave_configurada():
+        raise HTTPException(status_code=500, detail="Coloque a sua chave do TMDB no arquivo .env")
+
+    e_filme = linha["tipo"] == "filme"
+    caminho = f"/movie/{linha['tmdb_id']}" if e_filme else f"/tv/{linha['tmdb_id']}"
+    try:
+        dados = pedir(
+            caminho,
+            append_to_response=("credits" if e_filme else "aggregate_credits") + ",watch/providers",
+        )
+    except httpx.HTTPError:
+        raise HTTPException(status_code=502, detail="Não consegui falar com o TMDB")
+
+    creditos = dados.get("credits" if e_filme else "aggregate_credits", {})
+    elenco = []
+    for ator in creditos.get("cast", [])[:6]:
+        personagem = ator.get("character")
+        if not personagem and ator.get("roles"):
+            personagem = ator["roles"][0].get("character")
+        elenco.append(
+            {
+                "name": ator["name"],
+                "character": personagem or "",
+                "photoUrl": FOTO_URL + ator["profile_path"] if ator.get("profile_path") else None,
+            }
+        )
+
+    detalhes = titulo_para_site(linha)
+    detalhes["genres"] = [genero["name"] for genero in dados.get("genres", [])] or detalhes["genres"]
+    detalhes["cast"] = elenco
+
+    if e_filme:
+        detalhes["runtime"] = dados.get("runtime")
+        detalhes["directorsLabel"] = "Direção"
+        detalhes["directors"] = [
+            pessoa["name"] for pessoa in creditos.get("crew", []) if pessoa.get("job") == "Director"
+        ]
+    else:
+        detalhes["seasons"] = dados.get("number_of_seasons")
+        detalhes["directorsLabel"] = "Criação"
+        detalhes["directors"] = [pessoa["name"] for pessoa in dados.get("created_by", [])]
+
+    detalhes["watch"] = onde_assistir(dados)
+
+    cache_detalhes[titulo_id] = detalhes
+    return detalhes
+
+
+LOGO_URL = "https://image.tmdb.org/t/p/w92"
+
+
+def onde_assistir(dados):
+    brasil = dados.get("watch/providers", {}).get("results", {}).get("BR")
+    if not brasil:
+        return None
+
+    def lista(chave):
+        return [
+            {"nome": p["provider_name"], "logoUrl": LOGO_URL + p["logo_path"] if p.get("logo_path") else None}
+            for p in sorted(brasil.get(chave, []), key=lambda p: p.get("display_priority", 99))
+        ]
+
+    resultado = {
+        "link": brasil.get("link"),
+        "assinatura": lista("flatrate"),
+        "aluguel": lista("rent"),
+        "compra": lista("buy"),
+    }
+    if not (resultado["assinatura"] or resultado["aluguel"] or resultado["compra"]):
+        return None
+    return resultado
+
+
+class DadosCadastro(BaseModel):
+    nome: str
+    email: str
+    senha: str
+    generos: list[str] = []
+    aceitouTermos: bool = False
+
+
+class DadosLogin(BaseModel):
+    email: str
+    senha: str
+
+
+def caminho_da_imagem(nome_do_arquivo):
+    return f"/imagens/{nome_do_arquivo}" if nome_do_arquivo else None
+
+
+def ler_destaques(usuario):
+    try:
+        ids = json.loads(usuario["destaques"] or "[]")
+    except (ValueError, TypeError):
+        return []
+    return [i for i in ids if isinstance(i, int)]
+
+
+def destaques_ainda_favoritos(conexao, usuario):
+    favoritos = {
+        linha["titulo_id"]
+        for linha in conexao.execute("SELECT titulo_id FROM favoritos WHERE usuario_id = ?", (usuario["id"],))
+    }
+    return [i for i in ler_destaques(usuario) if i in favoritos]
+
+
+def perfil_publico(conexao, usuario):
+    generos = conexao.execute(
+        "SELECT genero FROM usuario_generos WHERE usuario_id = ? ORDER BY genero", (usuario["id"],)
+    ).fetchall()
+    total_favoritos = conexao.execute(
+        "SELECT COUNT(*) AS total FROM favoritos WHERE usuario_id = ?", (usuario["id"],)
+    ).fetchone()["total"]
+    return {
+        "id": usuario["id"],
+        "nome": usuario["nome"],
+        "teste": bool(usuario["teste"]),
+        "generos": [linha["genero"] for linha in generos],
+        "fotoUrl": caminho_da_imagem(usuario["foto"]),
+        "bannerUrl": caminho_da_imagem(usuario["banner"]),
+        "bio": usuario["bio"] or "",
+        "cidade": usuario["cidade"] or "",
+        "pronomes": usuario["pronomes"] or "",
+        "destaques": buscar_titulos_por_id(conexao, destaques_ainda_favoritos(conexao, usuario)),
+        "totalFavoritos": total_favoritos,
+    }
+
+
+def usuario_para_site(conexao, usuario):
+    return {**perfil_publico(conexao, usuario), "email": usuario["email"]}
+
+
+def abrir_sessao(conexao, usuario):
+    token = novo_token()
+    conexao.execute("INSERT INTO sessoes (token, usuario_id) VALUES (?, ?)", (token, usuario["id"]))
+    return {"token": token, "usuario": usuario_para_site(conexao, usuario)}
+
+
+def usuario_pelo_token(token):
+    with conectar() as conexao:
+        usuario = conexao.execute(
+            """
+            SELECT u.* FROM sessoes s
+            JOIN usuarios u ON u.id = s.usuario_id
+            WHERE s.token = ?
+            """,
+            (token,),
+        ).fetchone()
+    return dict(usuario) if usuario else None
+
+
+def usuario_logado(authorization: str | None = Header(default=None)):
+    if not authorization or not authorization.startswith("Bearer "):
+        raise HTTPException(status_code=401, detail="Faça login para continuar")
+    usuario = usuario_pelo_token(authorization.removeprefix("Bearer ").strip())
+    if not usuario:
+        raise HTTPException(status_code=401, detail="Sua sessão expirou. Entre de novo.")
+    return usuario
+
+
+@app.post("/cadastro")
+def cadastrar(dados: DadosCadastro):
+    nome = dados.nome.strip()
+    email = dados.email.strip().lower()
+
+    if not nome:
+        raise HTTPException(status_code=400, detail="Digite o seu nome.")
+    if "@" not in email or "." not in email.split("@")[-1]:
+        raise HTTPException(status_code=400, detail="Digite um e-mail válido.")
+    if len(dados.senha) < 6:
+        raise HTTPException(status_code=400, detail="A senha precisa ter pelo menos 6 caracteres.")
+    if not dados.aceitouTermos:
+        raise HTTPException(
+            status_code=400,
+            detail="Para criar a conta, confirme que tem 18 anos ou mais e que aceita os Termos de uso e a Política de privacidade.",
+        )
+
+    with conectar() as conexao:
+        if conexao.execute("SELECT 1 FROM usuarios WHERE email = ?", (email,)).fetchone():
+            raise HTTPException(status_code=409, detail="Já existe uma conta com esse e-mail.")
+
+        cursor = conexao.execute(
+            "INSERT INTO usuarios (nome, email, senha_hash, termos_aceitos_em) VALUES (?, ?, ?, CURRENT_TIMESTAMP)",
+            (nome, email, gerar_hash(dados.senha)),
+        )
+        for genero in dados.generos:
+            conexao.execute(
+                "INSERT OR IGNORE INTO usuario_generos (usuario_id, genero) VALUES (?, ?)",
+                (cursor.lastrowid, genero),
+            )
+        usuario = conexao.execute("SELECT * FROM usuarios WHERE id = ?", (cursor.lastrowid,)).fetchone()
+        return abrir_sessao(conexao, usuario)
+
+
+@app.post("/login")
+def entrar(dados: DadosLogin):
+    email = dados.email.strip().lower()
+    with conectar() as conexao:
+        usuario = conexao.execute("SELECT * FROM usuarios WHERE email = ?", (email,)).fetchone()
+        if not usuario or not conferir_senha(dados.senha, usuario["senha_hash"]):
+            raise HTTPException(status_code=401, detail="E-mail ou senha incorretos.")
+        return abrir_sessao(conexao, usuario)
+
+
+@app.get("/eu")
+def quem_sou_eu(usuario=Depends(usuario_logado)):
+    with conectar() as conexao:
+        return usuario_para_site(conexao, usuario)
+
+
+@app.post("/sair")
+def sair(usuario=Depends(usuario_logado), authorization: str | None = Header(default=None)):
+    token = (authorization or "").removeprefix("Bearer ").strip()
+    with conectar() as conexao:
+        conexao.execute("DELETE FROM sessoes WHERE token = ?", (token,))
+    return {"ok": True}
+
+
+class ConfirmacaoDeSenha(BaseModel):
+    senha: str
+
+
+@app.delete("/eu")
+async def excluir_conta(dados: ConfirmacaoDeSenha, usuario=Depends(usuario_logado)):
+    if not conferir_senha(dados.senha, usuario["senha_hash"]):
+        raise HTTPException(status_code=401, detail="Senha incorreta.")
+    with conectar() as conexao:
+        conexao.execute("DELETE FROM usuarios WHERE id = ?", (usuario["id"],))
+    apagar_arquivo_de_imagem(usuario["foto"])
+    apagar_arquivo_de_imagem(usuario["banner"])
+    for websocket in list(conexoes_abertas.pop(usuario["id"], set())):
+        try:
+            await websocket.close()
+        except Exception:
+            pass
+    return {"ok": True}
+
+
+PASTA_DAS_IMAGENS = Path(__file__).resolve().parent.parent / "data" / "imagens"
+TAMANHO_MAXIMO_DA_IMAGEM = 2 * 1024 * 1024
+NOME_DE_IMAGEM_VALIDO = re.compile(r"^[a-f0-9]{32}\.jpg$")
+TIPOS_DE_IMAGEM = {"foto", "banner"}
+
+LIMITES_DO_PERFIL = {"nome": 40, "bio": 300, "cidade": 60, "pronomes": 20}
+MAXIMO_DE_DESTAQUES = 4
+
+
+class DadosDoPerfil(BaseModel):
+    nome: str
+    bio: str = ""
+    cidade: str = ""
+    pronomes: str = ""
+    destaques: list[int] = []
+
+
+class NovaImagem(BaseModel):
+    imagem: str
+
+
+def apagar_arquivo_de_imagem(nome_do_arquivo):
+    if nome_do_arquivo and NOME_DE_IMAGEM_VALIDO.match(nome_do_arquivo):
+        (PASTA_DAS_IMAGENS / nome_do_arquivo).unlink(missing_ok=True)
+
+
+@app.put("/eu/perfil")
+def atualizar_perfil(dados: DadosDoPerfil, usuario=Depends(usuario_logado)):
+    campos = {
+        "nome": dados.nome.strip(),
+        "bio": dados.bio.strip(),
+        "cidade": dados.cidade.strip(),
+        "pronomes": dados.pronomes.strip(),
+    }
+    if not campos["nome"]:
+        raise HTTPException(status_code=400, detail="Seu nome não pode ficar vazio.")
+    nomes_bonitos = {"nome": "O nome", "bio": "A descrição", "cidade": "A cidade", "pronomes": "Os pronomes"}
+    for campo, limite in LIMITES_DO_PERFIL.items():
+        if len(campos[campo]) > limite:
+            raise HTTPException(
+                status_code=400, detail=f"{nomes_bonitos[campo]} pode ter no máximo {limite} caracteres."
+            )
+
+    destaques = list(dict.fromkeys(dados.destaques))
+    if len(destaques) > MAXIMO_DE_DESTAQUES:
+        raise HTTPException(status_code=400, detail=f"Escolha no máximo {MAXIMO_DE_DESTAQUES} destaques.")
+
+    with conectar() as conexao:
+        favoritos = {
+            linha["titulo_id"]
+            for linha in conexao.execute("SELECT titulo_id FROM favoritos WHERE usuario_id = ?", (usuario["id"],))
+        }
+        if any(i not in favoritos for i in destaques):
+            raise HTTPException(status_code=400, detail="Os destaques precisam estar nos seus favoritos.")
+
+        conexao.execute(
+            "UPDATE usuarios SET nome = ?, bio = ?, cidade = ?, pronomes = ?, destaques = ? WHERE id = ?",
+            (campos["nome"], campos["bio"], campos["cidade"], campos["pronomes"], json.dumps(destaques), usuario["id"]),
+        )
+        atualizado = conexao.execute("SELECT * FROM usuarios WHERE id = ?", (usuario["id"],)).fetchone()
+        return usuario_para_site(conexao, atualizado)
+
+
+@app.post("/eu/imagem/{tipo}")
+def enviar_imagem(tipo: str, dados: NovaImagem, usuario=Depends(usuario_logado)):
+    if tipo not in TIPOS_DE_IMAGEM:
+        raise HTTPException(status_code=404, detail="Tipo de imagem desconhecido.")
+
+    prefixo = "data:image/jpeg;base64,"
+    if not dados.imagem.startswith(prefixo):
+        raise HTTPException(status_code=400, detail="Envie a imagem em JPEG.")
+    try:
+        conteudo = base64.b64decode(dados.imagem[len(prefixo):], validate=True)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Imagem inválida.")
+
+    if len(conteudo) > TAMANHO_MAXIMO_DA_IMAGEM:
+        raise HTTPException(status_code=400, detail="A imagem pode ter no máximo 2 MB.")
+    if not conteudo.startswith(b"\xff\xd8\xff"):
+        raise HTTPException(status_code=400, detail="Esse arquivo não é uma imagem JPEG.")
+
+    PASTA_DAS_IMAGENS.mkdir(parents=True, exist_ok=True)
+    nome_do_arquivo = secrets.token_hex(16) + ".jpg"
+    (PASTA_DAS_IMAGENS / nome_do_arquivo).write_bytes(conteudo)
+
+    with conectar() as conexao:
+        conexao.execute(f"UPDATE usuarios SET {tipo} = ? WHERE id = ?", (nome_do_arquivo, usuario["id"]))
+        atualizado = conexao.execute("SELECT * FROM usuarios WHERE id = ?", (usuario["id"],)).fetchone()
+        resposta = usuario_para_site(conexao, atualizado)
+
+    apagar_arquivo_de_imagem(usuario[tipo])
+    return resposta
+
+
+@app.delete("/eu/imagem/{tipo}")
+def remover_imagem(tipo: str, usuario=Depends(usuario_logado)):
+    if tipo not in TIPOS_DE_IMAGEM:
+        raise HTTPException(status_code=404, detail="Tipo de imagem desconhecido.")
+    with conectar() as conexao:
+        conexao.execute(f"UPDATE usuarios SET {tipo} = NULL WHERE id = ?", (usuario["id"],))
+        atualizado = conexao.execute("SELECT * FROM usuarios WHERE id = ?", (usuario["id"],)).fetchone()
+        resposta = usuario_para_site(conexao, atualizado)
+    apagar_arquivo_de_imagem(usuario[tipo])
+    return resposta
+
+
+@app.get("/imagens/{nome_do_arquivo}")
+def mostrar_imagem(nome_do_arquivo: str):
+    if not NOME_DE_IMAGEM_VALIDO.match(nome_do_arquivo):
+        raise HTTPException(status_code=404, detail="Imagem não encontrada")
+    caminho = PASTA_DAS_IMAGENS / nome_do_arquivo
+    if not caminho.is_file():
+        raise HTTPException(status_code=404, detail="Imagem não encontrada")
+    return FileResponse(
+        caminho,
+        media_type="image/jpeg",
+        headers={"Cache-Control": "public, max-age=31536000, immutable", "X-Content-Type-Options": "nosniff"},
+    )
+
+
+@app.get("/eu/dados")
+def baixar_meus_dados(usuario=Depends(usuario_logado)):
+    uid = usuario["id"]
+    with conectar() as conexao:
+        def linhas(sql, *valores):
+            return [dict(linha) for linha in conexao.execute(sql, valores).fetchall()]
+
+        dados = {
+            "geradoEm": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
+            "conta": {
+                "id": uid,
+                "nome": usuario["nome"],
+                "email": usuario["email"],
+                "criadaEm": usuario["criado_em"],
+                "termosAceitosEm": usuario["termos_aceitos_em"],
+            },
+            "perfil": {
+                "bio": usuario["bio"],
+                "cidade": usuario["cidade"],
+                "pronomes": usuario["pronomes"],
+                "foto": caminho_da_imagem(usuario["foto"]),
+                "banner": caminho_da_imagem(usuario["banner"]),
+                "destaques": [t["title"] for t in buscar_titulos_por_id(conexao, ler_destaques(usuario))],
+            },
+            "generosEscolhidos": [l["genero"] for l in linhas("SELECT genero FROM usuario_generos WHERE usuario_id = ?", uid)],
+            "favoritos": linhas(
+                """
+                SELECT t.titulo, t.tipo, f.criado_em AS favoritadoEm FROM favoritos f
+                JOIN titulos t ON t.id = f.titulo_id WHERE f.usuario_id = ? ORDER BY f.criado_em
+                """,
+                uid,
+            ),
+            "matchesQueVoceDeu": linhas(
+                """
+                SELECT u.nome AS para, c.criado_em AS em FROM curtidas c
+                JOIN usuarios u ON u.id = c.para_id WHERE c.de_id = ? ORDER BY c.criado_em
+                """,
+                uid,
+            ),
+            "mensagens": linhas(
+                """
+                SELECT CASE WHEN m.de_id = ? THEN 'você' ELSE de.nome END AS de,
+                       CASE WHEN m.para_id = ? THEN 'você' ELSE para.nome END AS para,
+                       m.texto, m.criado_em AS em
+                FROM mensagens m
+                JOIN usuarios de ON de.id = m.de_id
+                JOIN usuarios para ON para.id = m.para_id
+                WHERE m.de_id = ? OR m.para_id = ? ORDER BY m.id
+                """,
+                uid, uid, uid, uid,
+            ),
+            "sessoesQueVoceAbriu": linhas(
+                "SELECT titulo, fonte, criado_em AS em FROM salas WHERE dono_id = ? ORDER BY criado_em", uid
+            ),
+            "mensagensEmSessoes": linhas(
+                """
+                SELECT s.titulo AS sessao, sm.texto, sm.criado_em AS em FROM sala_mensagens sm
+                JOIN salas s ON s.id = sm.sala_id WHERE sm.de_id = ? ORDER BY sm.id
+                """,
+                uid,
+            ),
+            "pessoasQueVoceBloqueou": linhas(
+                """
+                SELECT u.nome, b.criado_em AS em FROM bloqueios b
+                JOIN usuarios u ON u.id = b.para_id WHERE b.de_id = ? ORDER BY b.criado_em
+                """,
+                uid,
+            ),
+            "denunciasQueVoceFez": linhas(
+                "SELECT motivo, detalhes, criado_em AS em FROM denuncias WHERE de_id = ? ORDER BY criado_em", uid
+            ),
+        }
+
+    return Response(
+        content=json.dumps(dados, ensure_ascii=False, indent=2),
+        media_type="application/json",
+        headers={"Content-Disposition": 'attachment; filename="meus-dados-contracena.json"'},
+    )
+
+
+@app.get("/perfis/{outro_id}")
+def ver_perfil(outro_id: int, usuario=Depends(usuario_logado)):
+    with conectar() as conexao:
+        outro = conexao.execute("SELECT * FROM usuarios WHERE id = ?", (outro_id,)).fetchone()
+        if not outro or outro_id in ids_bloqueados(conexao, usuario["id"]):
+            raise HTTPException(status_code=404, detail="Perfil não encontrado")
+        perfil = perfil_publico(conexao, outro)
+        perfil["match"] = tem_match(conexao, usuario["id"], outro_id)
+        return perfil
+
+
+@app.get("/favoritos")
+def listar_favoritos(usuario=Depends(usuario_logado)):
+    with conectar() as conexao:
+        linhas = conexao.execute(
+            SELECT_TITULOS
+            + """
+            JOIN favoritos f ON f.titulo_id = t.id
+            WHERE f.usuario_id = ?
+            GROUP BY t.id
+            ORDER BY MAX(f.criado_em) DESC
+            """,
+            (usuario["id"],),
+        ).fetchall()
+    return [titulo_para_site(linha) for linha in linhas]
+
+
+@app.post("/favoritos/{titulo_id}")
+def favoritar(titulo_id: int, usuario=Depends(usuario_logado)):
+    with conectar() as conexao:
+        if not conexao.execute("SELECT 1 FROM titulos WHERE id = ?", (titulo_id,)).fetchone():
+            raise HTTPException(status_code=404, detail="Título não encontrado")
+        conexao.execute(
+            "INSERT OR IGNORE INTO favoritos (usuario_id, titulo_id) VALUES (?, ?)",
+            (usuario["id"], titulo_id),
+        )
+    return {"ok": True}
+
+
+@app.delete("/favoritos/{titulo_id}")
+def desfavoritar(titulo_id: int, usuario=Depends(usuario_logado)):
+    with conectar() as conexao:
+        conexao.execute(
+            "DELETE FROM favoritos WHERE usuario_id = ? AND titulo_id = ?",
+            (usuario["id"], titulo_id),
+        )
+    return {"ok": True}
+
+
+@app.get("/matches")
+def listar_matches(usuario=Depends(usuario_logado)):
+    with conectar() as conexao:
+        favoritos = {}
+        for linha in conexao.execute("SELECT usuario_id, titulo_id FROM favoritos"):
+            favoritos.setdefault(linha["usuario_id"], set()).add(linha["titulo_id"])
+
+        generos_escolhidos = {}
+        for linha in conexao.execute("SELECT usuario_id, genero FROM usuario_generos"):
+            generos_escolhidos.setdefault(linha["usuario_id"], []).append(linha["genero"])
+
+        generos_dos_titulos = {}
+        for linha in conexao.execute(
+            "SELECT tg.titulo_id, g.nome FROM titulo_generos tg JOIN generos g ON g.id = tg.genero_id"
+        ):
+            generos_dos_titulos.setdefault(linha["titulo_id"], []).append(linha["nome"])
+
+        popularidade = {
+            linha["id"]: linha["popularidade"] or 0
+            for linha in conexao.execute("SELECT id, popularidade FROM titulos")
+        }
+
+        def perfil(usuario_id):
+            favs = favoritos.get(usuario_id, set())
+            generos = [g for titulo_id in favs for g in generos_dos_titulos.get(titulo_id, [])]
+            return favs, perfil_de_generos(generos, generos_escolhidos.get(usuario_id, []))
+
+        meus_favoritos, meu_perfil = perfil(usuario["id"])
+
+        curtidas = {
+            (linha["de_id"], linha["para_id"])
+            for linha in conexao.execute("SELECT de_id, para_id FROM curtidas")
+        }
+
+        bloqueados = ids_bloqueados(conexao, usuario["id"])
+
+        resultados = []
+        for outro in conexao.execute("SELECT * FROM usuarios WHERE id != ?", (usuario["id"],)).fetchall():
+            if outro["id"] in bloqueados:
+                continue
+            favs, perfil_outro = perfil(outro["id"])
+            sintonia = calcular_sintonia(meus_favoritos, meu_perfil, favs, perfil_outro)
+            if sintonia <= 0:
+                continue
+            em_comum = sorted(meus_favoritos & favs, key=lambda i: popularidade.get(i, 0), reverse=True)
+            voce_curtiu = (usuario["id"], outro["id"]) in curtidas
+            curtiu_voce = (outro["id"], usuario["id"]) in curtidas
+            resultados.append(
+                {
+                    "usuario": {
+                        "id": outro["id"],
+                        "nome": outro["nome"],
+                        "teste": bool(outro["teste"]),
+                        "fotoUrl": caminho_da_imagem(outro["foto"]),
+                        "generos": generos_escolhidos.get(outro["id"], []),
+                    },
+                    "sintonia": sintonia,
+                    "voceDeuMatch": voce_curtiu,
+                    "match": voce_curtiu and curtiu_voce,
+                    "totalEmComum": len(em_comum),
+                    "emComum": em_comum[:8],
+                }
+            )
+
+        resultados.sort(key=lambda r: (r["sintonia"], r["totalEmComum"]), reverse=True)
+        resultados = resultados[:20]
+
+        for resultado in resultados:
+            resultado["emComum"] = buscar_titulos_por_id(conexao, resultado["emComum"])
+
+        return resultados
+
+
+@app.post("/matches/{outro_id}")
+def dar_match(outro_id: int, usuario=Depends(usuario_logado)):
+    if outro_id == usuario["id"]:
+        raise HTTPException(status_code=400, detail="Você não pode dar match em você mesma.")
+
+    with conectar() as conexao:
+        outro = conexao.execute("SELECT * FROM usuarios WHERE id = ?", (outro_id,)).fetchone()
+        if not outro or outro_id in ids_bloqueados(conexao, usuario["id"]):
+            raise HTTPException(status_code=404, detail="Pessoa não encontrada")
+
+        conexao.execute(
+            "INSERT OR IGNORE INTO curtidas (de_id, para_id) VALUES (?, ?)", (usuario["id"], outro_id)
+        )
+
+        if outro["teste"]:
+            conexao.execute(
+                "INSERT OR IGNORE INTO curtidas (de_id, para_id) VALUES (?, ?)", (outro_id, usuario["id"])
+            )
+
+        reciproco = conexao.execute(
+            "SELECT 1 FROM curtidas WHERE de_id = ? AND para_id = ?", (outro_id, usuario["id"])
+        ).fetchone()
+
+    return {"match": bool(reciproco)}
+
+
+@app.delete("/matches/{outro_id}")
+def desfazer_match(outro_id: int, usuario=Depends(usuario_logado)):
+    with conectar() as conexao:
+        conexao.execute(
+            "DELETE FROM curtidas WHERE de_id = ? AND para_id = ?", (usuario["id"], outro_id)
+        )
+    return {"ok": True}
+
+
+class NovaMensagem(BaseModel):
+    texto: str
+
+
+LIMITE_DA_MENSAGEM = 1000
+
+conexoes_abertas: dict[int, set[WebSocket]] = {}
+respostas_pendentes: set[asyncio.Task] = set()
+
+RESPOSTAS_DE_TESTE = [
+    "Oi! Que bom que deu match, nosso gosto é parecido mesmo 😄",
+    "Qual foi o último filme que você viu e amou?",
+    "Topa fazer uma maratona qualquer dia?",
+    "Eu sou do time que assiste os créditos até o fim. E você?",
+    "Me indica uma série que eu ainda não vi!",
+]
+
+
+def ids_bloqueados(conexao, usuario_id):
+    linhas = conexao.execute(
+        """
+        SELECT para_id AS outro FROM bloqueios WHERE de_id = ?
+        UNION
+        SELECT de_id AS outro FROM bloqueios WHERE para_id = ?
+        """,
+        (usuario_id, usuario_id),
+    ).fetchall()
+    return {linha["outro"] for linha in linhas}
+
+
+def tem_match(conexao, a, b):
+    if b in ids_bloqueados(conexao, a):
+        return False
+    linhas = conexao.execute(
+        """
+        SELECT COUNT(*) AS total FROM curtidas
+        WHERE (de_id = ? AND para_id = ?) OR (de_id = ? AND para_id = ?)
+        """,
+        (a, b, b, a),
+    ).fetchone()
+    return linhas["total"] == 2
+
+
+def mensagem_para_site(linha, usuario_id):
+    return {
+        "id": linha["id"],
+        "de": linha["de_id"],
+        "para": linha["para_id"],
+        "texto": linha["texto"],
+        "criadoEm": linha["criado_em"],
+        "minha": linha["de_id"] == usuario_id,
+    }
+
+
+def salvar_mensagem(de_id, para_id, texto):
+    with conectar() as conexao:
+        cursor = conexao.execute(
+            "INSERT INTO mensagens (de_id, para_id, texto) VALUES (?, ?, ?)", (de_id, para_id, texto)
+        )
+        return conexao.execute("SELECT * FROM mensagens WHERE id = ?", (cursor.lastrowid,)).fetchone()
+
+
+async def avisar_pelo_websocket(usuario_id, conversa_com, linha):
+    for websocket in list(conexoes_abertas.get(usuario_id, set())):
+        try:
+            await websocket.send_json(
+                {"tipo": "mensagem", "conversaCom": conversa_com, "mensagem": mensagem_para_site(linha, usuario_id)}
+            )
+        except Exception:
+            conexoes_abertas.get(usuario_id, set()).discard(websocket)
+
+
+async def entregar(linha):
+    await avisar_pelo_websocket(linha["de_id"], linha["para_id"], linha)
+    await avisar_pelo_websocket(linha["para_id"], linha["de_id"], linha)
+
+
+async def responder_como_perfil_de_teste(perfil_id, usuario_id):
+    await asyncio.sleep(1.5)
+    with conectar() as conexao:
+        if not tem_match(conexao, perfil_id, usuario_id):
+            return
+        em_comum = conexao.execute(
+            """
+            SELECT t.titulo FROM favoritos a
+            JOIN favoritos b ON b.titulo_id = a.titulo_id
+            JOIN titulos t ON t.id = a.titulo_id
+            WHERE a.usuario_id = ? AND b.usuario_id = ?
+            ORDER BY t.popularidade DESC LIMIT 1
+            """,
+            (perfil_id, usuario_id),
+        ).fetchone()
+
+    opcoes = list(RESPOSTAS_DE_TESTE)
+    if em_comum:
+        opcoes.append(f"Vi que você também gosta de {em_comum['titulo']}! O que achou?")
+    linha = salvar_mensagem(perfil_id, usuario_id, random.choice(opcoes))
+    await entregar(linha)
+
+
+@app.get("/conversas")
+def listar_conversas(usuario=Depends(usuario_logado)):
+    with conectar() as conexao:
+        pessoas = conexao.execute(
+            """
+            SELECT u.* FROM usuarios u
+            WHERE u.id IN (
+                SELECT a.para_id FROM curtidas a
+                JOIN curtidas b ON b.de_id = a.para_id AND b.para_id = a.de_id
+                WHERE a.de_id = ?
+            )
+            AND u.id NOT IN (SELECT para_id FROM bloqueios WHERE de_id = ?)
+            AND u.id NOT IN (SELECT de_id FROM bloqueios WHERE para_id = ?)
+            """,
+            (usuario["id"], usuario["id"], usuario["id"]),
+        ).fetchall()
+
+        conversas = []
+        for pessoa in pessoas:
+            ultima = conexao.execute(
+                """
+                SELECT * FROM mensagens
+                WHERE (de_id = ? AND para_id = ?) OR (de_id = ? AND para_id = ?)
+                ORDER BY id DESC LIMIT 1
+                """,
+                (usuario["id"], pessoa["id"], pessoa["id"], usuario["id"]),
+            ).fetchone()
+
+            em_comum = conexao.execute(
+                """
+                SELECT t.id FROM favoritos a
+                JOIN favoritos b ON b.titulo_id = a.titulo_id
+                JOIN titulos t ON t.id = a.titulo_id
+                WHERE a.usuario_id = ? AND b.usuario_id = ?
+                ORDER BY t.popularidade DESC LIMIT 1
+                """,
+                (usuario["id"], pessoa["id"]),
+            ).fetchone()
+
+            conversas.append(
+                {
+                    "usuario": {
+                        "id": pessoa["id"],
+                        "nome": pessoa["nome"],
+                        "teste": bool(pessoa["teste"]),
+                        "fotoUrl": caminho_da_imagem(pessoa["foto"]),
+                    },
+                    "ultimaMensagem": mensagem_para_site(ultima, usuario["id"]) if ultima else None,
+                    "emComum": buscar_titulos_por_id(conexao, [em_comum["id"]])[0] if em_comum else None,
+                }
+            )
+
+    conversas.sort(
+        key=lambda c: c["ultimaMensagem"]["id"] if c["ultimaMensagem"] else 0,
+        reverse=True,
+    )
+    return conversas
+
+
+@app.get("/conversas/{outro_id}")
+def ler_conversa(outro_id: int, usuario=Depends(usuario_logado)):
+    with conectar() as conexao:
+        if not tem_match(conexao, usuario["id"], outro_id):
+            raise HTTPException(status_code=403, detail="Vocês precisam dar match para conversar.")
+        linhas = conexao.execute(
+            """
+            SELECT * FROM mensagens
+            WHERE (de_id = ? AND para_id = ?) OR (de_id = ? AND para_id = ?)
+            ORDER BY id
+            """,
+            (usuario["id"], outro_id, outro_id, usuario["id"]),
+        ).fetchall()
+    return [mensagem_para_site(linha, usuario["id"]) for linha in linhas]
+
+
+@app.post("/conversas/{outro_id}")
+async def enviar_mensagem(outro_id: int, dados: NovaMensagem, usuario=Depends(usuario_logado)):
+    texto = dados.texto.strip()
+    if not texto:
+        raise HTTPException(status_code=400, detail="Escreva alguma coisa antes de enviar.")
+    if len(texto) > LIMITE_DA_MENSAGEM:
+        raise HTTPException(status_code=400, detail=f"A mensagem pode ter no máximo {LIMITE_DA_MENSAGEM} caracteres.")
+
+    with conectar() as conexao:
+        if not tem_match(conexao, usuario["id"], outro_id):
+            raise HTTPException(status_code=403, detail="Vocês precisam dar match para conversar.")
+        outro = conexao.execute("SELECT teste FROM usuarios WHERE id = ?", (outro_id,)).fetchone()
+
+    linha = salvar_mensagem(usuario["id"], outro_id, texto)
+    await entregar(linha)
+
+    if outro and outro["teste"]:
+        tarefa = asyncio.create_task(responder_como_perfil_de_teste(outro_id, usuario["id"]))
+        respostas_pendentes.add(tarefa)
+        tarefa.add_done_callback(respostas_pendentes.discard)
+
+    return mensagem_para_site(linha, usuario["id"])
+
+
+MOTIVOS_DE_DENUNCIA = {
+    "spam": "Spam ou propaganda",
+    "ofensa": "Ofensas ou assédio",
+    "perfil_falso": "Perfil falso",
+    "conteudo_improprio": "Conteúdo impróprio",
+    "outro": "Outro motivo",
+}
+LIMITE_DOS_DETALHES = 500
+
+
+class NovaDenuncia(BaseModel):
+    motivo: str
+    detalhes: str = ""
+
+
+def bloquear_no_banco(conexao, quem, quem_bloqueou):
+    conexao.execute(
+        "INSERT OR IGNORE INTO bloqueios (de_id, para_id) VALUES (?, ?)", (quem, quem_bloqueou)
+    )
+    conexao.execute(
+        "DELETE FROM curtidas WHERE (de_id = ? AND para_id = ?) OR (de_id = ? AND para_id = ?)",
+        (quem, quem_bloqueou, quem_bloqueou, quem),
+    )
+
+
+def pessoa_existe(conexao, outro_id, usuario_id):
+    if outro_id == usuario_id:
+        raise HTTPException(status_code=400, detail="Você não pode fazer isso com você mesma.")
+    if not conexao.execute("SELECT 1 FROM usuarios WHERE id = ?", (outro_id,)).fetchone():
+        raise HTTPException(status_code=404, detail="Pessoa não encontrada")
+
+
+@app.get("/bloqueios")
+def listar_bloqueios(usuario=Depends(usuario_logado)):
+    with conectar() as conexao:
+        linhas = conexao.execute(
+            """
+            SELECT u.id, u.nome, b.criado_em FROM bloqueios b
+            JOIN usuarios u ON u.id = b.para_id
+            WHERE b.de_id = ?
+            ORDER BY b.criado_em DESC
+            """,
+            (usuario["id"],),
+        ).fetchall()
+    return [{"id": l["id"], "nome": l["nome"], "criadoEm": l["criado_em"]} for l in linhas]
+
+
+@app.post("/bloqueios/{outro_id}")
+def bloquear(outro_id: int, usuario=Depends(usuario_logado)):
+    with conectar() as conexao:
+        pessoa_existe(conexao, outro_id, usuario["id"])
+        bloquear_no_banco(conexao, usuario["id"], outro_id)
+    return {"ok": True}
+
+
+@app.delete("/bloqueios/{outro_id}")
+def desbloquear(outro_id: int, usuario=Depends(usuario_logado)):
+    with conectar() as conexao:
+        conexao.execute(
+            "DELETE FROM bloqueios WHERE de_id = ? AND para_id = ?", (usuario["id"], outro_id)
+        )
+    return {"ok": True}
+
+
+@app.post("/denuncias/{outro_id}")
+def denunciar(outro_id: int, dados: NovaDenuncia, usuario=Depends(usuario_logado)):
+    if dados.motivo not in MOTIVOS_DE_DENUNCIA:
+        raise HTTPException(status_code=400, detail="Escolha um motivo para a denúncia.")
+    detalhes = dados.detalhes.strip()
+    if len(detalhes) > LIMITE_DOS_DETALHES:
+        raise HTTPException(
+            status_code=400, detail=f"Os detalhes podem ter no máximo {LIMITE_DOS_DETALHES} caracteres."
+        )
+
+    with conectar() as conexao:
+        pessoa_existe(conexao, outro_id, usuario["id"])
+        conexao.execute(
+            "INSERT INTO denuncias (de_id, para_id, motivo, detalhes) VALUES (?, ?, ?, ?)",
+            (usuario["id"], outro_id, dados.motivo, detalhes or None),
+        )
+        bloquear_no_banco(conexao, usuario["id"], outro_id)
+    return {"ok": True}
+
+
+MEIA_VIDA_EM_DIAS = 7
+
+
+def idade_em_dias(criado_em, agora):
+    try:
+        data = datetime.strptime(criado_em, "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc)
+    except (TypeError, ValueError):
+        return 0
+    return max((agora - data).total_seconds() / UM_DIA, 0)
+
+
+@app.get("/em-alta-contracena")
+def em_alta_no_contracena(limite: int = 20):
+    limite = max(1, min(limite, 50))
+    agora = datetime.now(timezone.utc)
+    pontos = {}
+    with conectar() as conexao:
+        for linha in conexao.execute("SELECT titulo_id, criado_em FROM favoritos"):
+            peso = 0.5 ** (idade_em_dias(linha["criado_em"], agora) / MEIA_VIDA_EM_DIAS)
+            pontos[linha["titulo_id"]] = pontos.get(linha["titulo_id"], 0) + peso
+
+        popularidade = {
+            linha["id"]: linha["popularidade"] or 0
+            for linha in conexao.execute("SELECT id, popularidade FROM titulos")
+        }
+        ranking = sorted(pontos, key=lambda i: (pontos[i], popularidade.get(i, 0)), reverse=True)
+        return buscar_titulos_por_id(conexao, ranking[:limite])
+
+
+ID_DO_YOUTUBE = re.compile(r"^[A-Za-z0-9_-]{11}$")
+ID_DO_DRIVE = re.compile(r"^[A-Za-z0-9_-]{20,120}$")
+ID_DA_SALA = re.compile(r"^[a-z0-9]{8}$")
+LIMITE_DO_TITULO_DA_SALA = 120
+LIMITE_DA_MENSAGEM_DA_SALA = 500
+DURACAO_DA_SALA = 24 * 60 * 60
+POSICAO_MAXIMA = 24 * 60 * 60
+
+presencas: dict[str, dict[WebSocket, dict]] = {}
+
+
+class NovaSala(BaseModel):
+    link: str
+    titulo: str = ""
+
+
+class NovaMensagemDaSala(BaseModel):
+    texto: str
+
+
+def ler_link_de_video(link):
+    link = link.strip()
+    if not link or len(link) > 500:
+        return None
+    try:
+        url = urllib.parse.urlparse(link if "://" in link else "https://" + link)
+    except ValueError:
+        return None
+
+    host = (url.hostname or "").lower()
+    for prefixo in ("www.", "m.", "music."):
+        host = host.removeprefix(prefixo)
+    partes = [parte for parte in url.path.split("/") if parte]
+    consulta = urllib.parse.parse_qs(url.query)
+
+    if host in ("youtube.com", "youtube-nocookie.com", "youtu.be"):
+        if host == "youtu.be":
+            codigo = partes[0] if partes else None
+        elif partes[:1] == ["watch"] or not partes:
+            codigo = consulta.get("v", [None])[0]
+        elif partes[0] in ("embed", "shorts", "live", "v") and len(partes) > 1:
+            codigo = partes[1]
+        else:
+            codigo = None
+        return ("youtube", codigo) if codigo and ID_DO_YOUTUBE.match(codigo) else None
+
+    if host in ("drive.google.com", "docs.google.com"):
+        codigo = None
+        if "d" in partes and partes.index("d") + 1 < len(partes):
+            codigo = partes[partes.index("d") + 1]
+        elif "id" in consulta:
+            codigo = consulta["id"][0]
+        return ("drive", codigo) if codigo and ID_DO_DRIVE.match(codigo) else None
+
+    return None
+
+
+def titulo_do_youtube(codigo):
+    try:
+        resposta = httpx.get(
+            "https://www.youtube.com/oembed",
+            params={"url": f"https://www.youtube.com/watch?v={codigo}", "format": "json"},
+            timeout=10,
+        )
+    except httpx.HTTPError:
+        return None
+    if resposta.status_code in (401, 403):
+        raise HTTPException(
+            status_code=400, detail="Esse vídeo só pode ser visto no próprio YouTube. Escolhe outro?"
+        )
+    if resposta.status_code == 404:
+        raise HTTPException(status_code=400, detail="Não achei esse vídeo. Pode ser que ele seja privado.")
+    if resposta.status_code != 200:
+        return None
+    return resposta.json().get("title")
+
+
+def pode_ver_sala(conexao, sala, usuario_id):
+    return sala["dono_id"] == usuario_id or tem_match(conexao, sala["dono_id"], usuario_id)
+
+
+def estado_da_sala(sala):
+    return {
+        "tocando": bool(sala["tocando"]),
+        "posicao": sala["posicao"],
+        "atualizadoEm": sala["atualizado_em"] * 1000,
+    }
+
+
+def pessoa_resumida(usuario):
+    return {"id": usuario["id"], "nome": usuario["nome"], "fotoUrl": caminho_da_imagem(usuario["foto"])}
+
+
+def quem_esta_na_sala(sala_id):
+    pessoas = {}
+    for usuario in presencas.get(sala_id, {}).values():
+        pessoas[usuario["id"]] = pessoa_resumida(usuario)
+    return list(pessoas.values())
+
+
+def sala_para_site(conexao, sala):
+    dono = conexao.execute("SELECT * FROM usuarios WHERE id = ?", (sala["dono_id"],)).fetchone()
+    return {
+        "id": sala["id"],
+        "fonte": sala["fonte"],
+        "videoId": sala["video_id"],
+        "titulo": sala["titulo"],
+        "tituloId": sala["titulo_id"],
+        "dono": pessoa_resumida(dono),
+        "ativa": bool(sala["ativa"]),
+        "criadoEm": sala["criado_em"],
+        "presentes": quem_esta_na_sala(sala["id"]),
+    }
+
+
+def mensagem_da_sala_para_site(conexao, linha):
+    autor = conexao.execute("SELECT * FROM usuarios WHERE id = ?", (linha["de_id"],)).fetchone()
+    return {
+        "id": linha["id"],
+        "de": pessoa_resumida(autor) if autor else None,
+        "texto": linha["texto"],
+        "criadoEm": linha["criado_em"],
+    }
+
+
+async def avisar_na_sala(sala_id, aviso):
+    for websocket in list(presencas.get(sala_id, {})):
+        try:
+            await websocket.send_json(aviso)
+        except Exception:
+            presencas.get(sala_id, {}).pop(websocket, None)
+
+
+async def avisar_presenca(sala_id):
+    await avisar_na_sala(sala_id, {"tipo": "sala:presenca", "sala": sala_id, "presentes": quem_esta_na_sala(sala_id)})
+
+
+async def avisar_matches_da_sala_nova(conexao, sala, dono):
+    resumo = sala_para_site(conexao, sala)
+    matches = conexao.execute(
+        """
+        SELECT a.para_id AS id FROM curtidas a
+        JOIN curtidas b ON b.de_id = a.para_id AND b.para_id = a.de_id
+        WHERE a.de_id = ?
+        """,
+        (dono["id"],),
+    ).fetchall()
+    for linha in matches:
+        if not tem_match(conexao, dono["id"], linha["id"]):
+            continue
+        for websocket in list(conexoes_abertas.get(linha["id"], set())):
+            try:
+                await websocket.send_json({"tipo": "sala:nova", "sala": resumo})
+            except Exception:
+                conexoes_abertas.get(linha["id"], set()).discard(websocket)
+
+
+async def criar_sala(usuario, fonte, video_id, titulo, titulo_id=None):
+    sala_id = secrets.token_hex(4)
+    with conectar() as conexao:
+        antigas = conexao.execute(
+            "SELECT id FROM salas WHERE dono_id = ? AND ativa = 1", (usuario["id"],)
+        ).fetchall()
+        conexao.execute("UPDATE salas SET ativa = 0 WHERE dono_id = ? AND ativa = 1", (usuario["id"],))
+        conexao.execute(
+            """
+            INSERT INTO salas (id, dono_id, fonte, video_id, titulo, titulo_id, atualizado_em)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (sala_id, usuario["id"], fonte, video_id, titulo[:LIMITE_DO_TITULO_DA_SALA], titulo_id, time.time()),
+        )
+
+    with conectar() as conexao:
+        sala = conexao.execute("SELECT * FROM salas WHERE id = ?", (sala_id,)).fetchone()
+        dono = conexao.execute("SELECT * FROM usuarios WHERE id = ?", (usuario["id"],)).fetchone()
+        resposta = sala_para_site(conexao, sala)
+        await avisar_matches_da_sala_nova(conexao, sala, dono)
+
+    for antiga in antigas:
+        await encerrar_presencas(antiga["id"])
+    return resposta
+
+
+async def encerrar_presencas(sala_id):
+    await avisar_na_sala(sala_id, {"tipo": "sala:encerrada", "sala": sala_id})
+    presencas.pop(sala_id, None)
+
+
+def buscar_sala(conexao, sala_id, usuario):
+    if not ID_DA_SALA.match(sala_id):
+        raise HTTPException(status_code=404, detail="Sessão não encontrada")
+    sala = conexao.execute("SELECT * FROM salas WHERE id = ?", (sala_id,)).fetchone()
+    if not sala or not pode_ver_sala(conexao, sala, usuario["id"]):
+        raise HTTPException(status_code=404, detail="Sessão não encontrada")
+    return sala
+
+
+@app.post("/salas")
+async def nova_sala(dados: NovaSala, usuario=Depends(usuario_logado)):
+    lido = ler_link_de_video(dados.link)
+    if not lido:
+        raise HTTPException(
+            status_code=400,
+            detail="Esse link não parece ser do YouTube nem do Google Drive. Confere e tenta de novo?",
+        )
+    fonte, video_id = lido
+    titulo = dados.titulo.strip()
+    if fonte == "youtube":
+        titulo = titulo or await asyncio.to_thread(titulo_do_youtube, video_id) or "Vídeo do YouTube"
+    else:
+        titulo = titulo or "Vídeo do Google Drive"
+    return await criar_sala(usuario, fonte, video_id, titulo)
+
+
+@app.post("/salas/trailer/{titulo_id}")
+async def sala_do_trailer(titulo_id: int, usuario=Depends(usuario_logado)):
+    with conectar() as conexao:
+        titulo = conexao.execute("SELECT * FROM titulos WHERE id = ?", (titulo_id,)).fetchone()
+    if not titulo:
+        raise HTTPException(status_code=404, detail="Título não encontrado")
+
+    caminho = f"/{'movie' if titulo['tipo'] == 'filme' else 'tv'}/{titulo['tmdb_id']}/videos"
+    trailer = None
+    for idioma in ("pt-BR", "en-US"):
+        try:
+            videos = (await asyncio.to_thread(pedir, caminho, language=idioma)).get("results", [])
+        except Exception:
+            videos = []
+        candidatos = [v for v in videos if v.get("site") == "YouTube" and ID_DO_YOUTUBE.match(v.get("key", ""))]
+        candidatos.sort(key=lambda v: (v.get("type") == "Trailer", bool(v.get("official"))), reverse=True)
+        if candidatos:
+            trailer = candidatos[0]
+            break
+    if not trailer:
+        raise HTTPException(status_code=404, detail="Esse título ainda não tem trailer no YouTube.")
+
+    return await criar_sala(usuario, "youtube", trailer["key"], f"Trailer: {titulo['titulo']}", titulo_id)
+
+
+@app.get("/salas")
+def listar_salas(usuario=Depends(usuario_logado)):
+    limite = datetime.fromtimestamp(time.time() - DURACAO_DA_SALA, timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+    with conectar() as conexao:
+        salas = conexao.execute(
+            "SELECT * FROM salas WHERE ativa = 1 AND criado_em >= ? ORDER BY criado_em DESC", (limite,)
+        ).fetchall()
+        visiveis = [sala_para_site(conexao, s) for s in salas if pode_ver_sala(conexao, s, usuario["id"])]
+    visiveis.sort(key=lambda s: (s["dono"]["id"] == usuario["id"], len(s["presentes"])), reverse=True)
+    return visiveis
+
+
+@app.get("/salas/{sala_id}")
+def abrir_sala(sala_id: str, usuario=Depends(usuario_logado)):
+    with conectar() as conexao:
+        sala = buscar_sala(conexao, sala_id, usuario)
+        mensagens = conexao.execute(
+            "SELECT * FROM (SELECT * FROM sala_mensagens WHERE sala_id = ? ORDER BY id DESC LIMIT 100) ORDER BY id",
+            (sala_id,),
+        ).fetchall()
+        return {
+            **sala_para_site(conexao, sala),
+            "estado": estado_da_sala(sala),
+            "agora": time.time() * 1000,
+            "mensagens": [mensagem_da_sala_para_site(conexao, m) for m in mensagens],
+        }
+
+
+@app.delete("/salas/{sala_id}")
+async def encerrar_sala(sala_id: str, usuario=Depends(usuario_logado)):
+    with conectar() as conexao:
+        sala = buscar_sala(conexao, sala_id, usuario)
+        if sala["dono_id"] != usuario["id"]:
+            raise HTTPException(status_code=403, detail="Só quem abriu a sessão pode fechar.")
+        conexao.execute("UPDATE salas SET ativa = 0 WHERE id = ?", (sala_id,))
+    await encerrar_presencas(sala_id)
+    return {"ok": True}
+
+
+@app.post("/salas/{sala_id}/mensagens")
+async def mensagem_na_sala(sala_id: str, dados: NovaMensagemDaSala, usuario=Depends(usuario_logado)):
+    texto = dados.texto.strip()
+    if not texto:
+        raise HTTPException(status_code=400, detail="Escreva alguma coisa antes de enviar.")
+    if len(texto) > LIMITE_DA_MENSAGEM_DA_SALA:
+        raise HTTPException(
+            status_code=400, detail=f"A mensagem pode ter no máximo {LIMITE_DA_MENSAGEM_DA_SALA} caracteres."
+        )
+    with conectar() as conexao:
+        sala = buscar_sala(conexao, sala_id, usuario)
+        if not sala["ativa"]:
+            raise HTTPException(status_code=400, detail="Essa sessão já acabou.")
+        cursor = conexao.execute(
+            "INSERT INTO sala_mensagens (sala_id, de_id, texto) VALUES (?, ?, ?)", (sala_id, usuario["id"], texto)
+        )
+        linha = conexao.execute("SELECT * FROM sala_mensagens WHERE id = ?", (cursor.lastrowid,)).fetchone()
+        mensagem = mensagem_da_sala_para_site(conexao, linha)
+    await avisar_na_sala(sala_id, {"tipo": "sala:mensagem", "sala": sala_id, "mensagem": mensagem})
+    return mensagem
+
+
+async def tratar_aviso_da_sala(websocket, usuario, dados):
+    tipo = dados.get("tipo")
+    sala_id = dados.get("sala")
+    if not isinstance(sala_id, str) or not ID_DA_SALA.match(sala_id):
+        return
+
+    if tipo == "sala:entrar":
+        with conectar() as conexao:
+            sala = conexao.execute("SELECT * FROM salas WHERE id = ?", (sala_id,)).fetchone()
+            if not sala or not sala["ativa"] or not pode_ver_sala(conexao, sala, usuario["id"]):
+                await websocket.send_json({"tipo": "sala:encerrada", "sala": sala_id})
+                return
+        presencas.setdefault(sala_id, {})[websocket] = usuario
+        await websocket.send_json(
+            {"tipo": "sala:estado", "sala": sala_id, "estado": estado_da_sala(sala), "agora": time.time() * 1000}
+        )
+        await avisar_presenca(sala_id)
+
+    elif tipo == "sala:sair":
+        if presencas.get(sala_id, {}).pop(websocket, None):
+            await avisar_presenca(sala_id)
+
+    elif tipo == "sala:controle":
+        if websocket not in presencas.get(sala_id, {}):
+            return
+        acao = dados.get("acao")
+        posicao = dados.get("posicao")
+        if acao not in ("play", "pause", "seek"):
+            return
+        if not isinstance(posicao, (int, float)) or not math.isfinite(posicao):
+            return
+        posicao = min(max(float(posicao), 0), POSICAO_MAXIMA)
+
+        with conectar() as conexao:
+            sala = conexao.execute("SELECT * FROM salas WHERE id = ?", (sala_id,)).fetchone()
+            if not sala or not sala["ativa"]:
+                return
+            tocando = acao == "play" or (acao == "seek" and bool(sala["tocando"]))
+            agora = time.time()
+            conexao.execute(
+                "UPDATE salas SET tocando = ?, posicao = ?, atualizado_em = ? WHERE id = ?",
+                (int(tocando), posicao, agora, sala_id),
+            )
+            estado = {"tocando": tocando, "posicao": posicao, "atualizadoEm": agora * 1000}
+
+        await avisar_na_sala(
+            sala_id,
+            {
+                "tipo": "sala:estado",
+                "sala": sala_id,
+                "estado": estado,
+                "agora": time.time() * 1000,
+                "acao": acao,
+                "por": {"id": usuario["id"], "nome": usuario["nome"]},
+            },
+        )
+
+
+@app.websocket("/ws")
+async def canal_em_tempo_real(websocket: WebSocket, token: str = ""):
+    usuario = usuario_pelo_token(token)
+    if not usuario:
+        await websocket.close(code=1008)
+        return
+
+    await websocket.accept()
+    conexoes_abertas.setdefault(usuario["id"], set()).add(websocket)
+    try:
+        while True:
+            texto = await websocket.receive_text()
+            if len(texto) > 2000:
+                continue
+            try:
+                dados = json.loads(texto)
+            except ValueError:
+                continue
+            if isinstance(dados, dict):
+                await tratar_aviso_da_sala(websocket, usuario, dados)
+    except WebSocketDisconnect:
+        pass
+    finally:
+        conexoes_abertas.get(usuario["id"], set()).discard(websocket)
+        for sala_id in [s for s, quem in presencas.items() if websocket in quem]:
+            presencas[sala_id].pop(websocket, None)
+            await avisar_presenca(sala_id)

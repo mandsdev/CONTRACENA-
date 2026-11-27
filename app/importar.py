@@ -1,0 +1,116 @@
+import time
+
+from app.database import conectar, criar_tabelas, salvar_titulo
+from app.tmdb import IMAGEM_URL, chave_configurada, pedir
+
+PAGINAS_FILMES_POPULARES = 50
+PAGINAS_FILMES_MAIS_VOTADOS = 50
+PAGINAS_SERIES_POPULARES = 25
+PAGINAS_SERIES_MAIS_VOTADAS = 50
+
+VERSAO_DO_CATALOGO = 2
+
+GENEROS_DE_SERIE = {
+    10759: [28, 12],
+    10765: [878, 14],
+    10768: [10752],
+    10762: [10751],
+}
+SERIES_IGNORADAS = {10763, 10764, 10766, 10767}
+
+
+def converter_generos_de_serie(genero_ids):
+    convertidos = []
+    for genero_id in genero_ids:
+        convertidos.extend(GENEROS_DE_SERIE.get(genero_id, [genero_id]))
+    return list(dict.fromkeys(convertidos))
+
+
+def importar_generos(conexao):
+    generos = pedir("/genre/movie/list")["genres"]
+    for genero in generos:
+        conexao.execute(
+            "INSERT OR REPLACE INTO generos (id, nome) VALUES (?, ?)",
+            (genero["id"], genero["name"]),
+        )
+    return len(generos)
+
+
+def salvar_do_tmdb(conexao, item, tipo, exigir_sinopse=True):
+    if not item.get("poster_path") or item.get("adult"):
+        return None
+    if exigir_sinopse and not item.get("overview"):
+        return None
+
+    genero_ids = item.get("genre_ids", [])
+    if tipo == "serie":
+        if exigir_sinopse and SERIES_IGNORADAS.intersection(genero_ids):
+            return None
+        genero_ids = converter_generos_de_serie(genero_ids)
+
+    return salvar_titulo(
+        conexao,
+        item["id"],
+        tipo,
+        item.get("title") or item.get("name"),
+        item.get("overview") or "",
+        IMAGEM_URL + item["poster_path"],
+        item.get("release_date") or item.get("first_air_date"),
+        item.get("vote_average"),
+        item.get("popularity"),
+        genero_ids,
+    )
+
+
+def importar_lista(conexao, tipo, ordem, paginas, avisar):
+    caminho = "/discover/movie" if tipo == "filme" else "/discover/tv"
+    nome = "Filmes" if tipo == "filme" else "Séries"
+    total = 0
+    for pagina in range(1, paginas + 1):
+        dados = pedir(
+            caminho,
+            sort_by=ordem,
+            include_adult="false",
+            page=pagina,
+            **{"vote_count.gte": 200},
+        )
+        for item in dados["results"]:
+            if salvar_do_tmdb(conexao, item, tipo):
+                total += 1
+        conexao.commit()
+        avisar(f"{nome} ({ordem}): página {pagina}/{paginas} ({total} até agora)")
+        time.sleep(0.1)
+    return total
+
+
+def importar_mais_votados(conexao, avisar):
+    filmes = importar_lista(conexao, "filme", "vote_count.desc", PAGINAS_FILMES_MAIS_VOTADOS, avisar)
+    series = importar_lista(conexao, "serie", "vote_count.desc", PAGINAS_SERIES_MAIS_VOTADAS, avisar)
+    return filmes, series
+
+
+def importar_tudo(avisar=print):
+    if not chave_configurada():
+        avisar("Coloque a sua chave do TMDB no arquivo .env antes de importar.")
+        return
+
+    criar_tabelas()
+    with conectar() as conexao:
+        avisar(f"{importar_generos(conexao)} gêneros salvos.")
+        importar_lista(conexao, "filme", "popularity.desc", PAGINAS_FILMES_POPULARES, avisar)
+        importar_lista(conexao, "serie", "popularity.desc", PAGINAS_SERIES_POPULARES, avisar)
+        importar_mais_votados(conexao, avisar)
+    avisar("Pronto! Catálogo importado.")
+
+
+def atualizar_catalogo(avisar=print):
+    with conectar() as conexao:
+        importar_mais_votados(conexao, avisar)
+    avisar("Pronto! Catálogo atualizado.")
+
+
+if __name__ == "__main__":
+    from app.perfis_teste import criar_perfis_teste
+
+    importar_tudo()
+    criar_perfis_teste()
