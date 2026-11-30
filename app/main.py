@@ -551,6 +551,55 @@ def limpar_tentativas(email):
 UsuarioLogado = Annotated[dict, Depends(usuario_logado)]
 
 
+@app.get("/recomendacoes")
+def recomendar_titulos(usuario: UsuarioLogado, limite: int = 20):
+    limite = max(1, min(limite, 50))
+    with conectar() as conexao:
+        generos_escolhidos = [
+            linha["genero"]
+            for linha in conexao.execute("SELECT genero FROM usuario_generos WHERE usuario_id = ?", (usuario["id"],))
+        ]
+        generos_dos_favoritos = [
+            linha["nome"]
+            for linha in conexao.execute(
+                """SELECT g.nome FROM favoritos f
+                JOIN titulo_generos tg ON tg.titulo_id = f.titulo_id
+                JOIN generos g ON g.id = tg.genero_id
+                WHERE f.usuario_id = ?""",
+                (usuario["id"],),
+            )
+        ]
+        perfil = perfil_de_generos(generos_dos_favoritos, generos_escolhidos)
+        if not perfil:
+            return []
+
+        linhas = conexao.execute(
+            SELECT_TITULOS
+            + " WHERE NOT EXISTS (SELECT 1 FROM favoritos f WHERE f.usuario_id = ? AND f.titulo_id = t.id)"
+            + " GROUP BY t.id",
+            (usuario["id"],),
+        ).fetchall()
+
+        pontuados = []
+        for linha in linhas:
+            generos = set(linha["generos"].split(",")) if linha["generos"] else set()
+            comuns = set(perfil) & generos
+            produto = sum(perfil[genero] for genero in comuns)
+            tamanho_do_perfil = math.sqrt(sum(peso**2 for peso in perfil.values()))
+            tamanho_dos_generos = math.sqrt(len(generos))
+            semelhanca = (
+                produto / (tamanho_do_perfil * tamanho_dos_generos)
+                if tamanho_do_perfil and tamanho_dos_generos
+                else 0
+            )
+            if semelhanca <= 0:
+                continue
+            pontuados.append((semelhanca, linha["popularidade"] or 0, linha["nota"] or 0, linha))
+
+        pontuados.sort(key=lambda item: (item[0], item[1], item[2]), reverse=True)
+        return [titulo_para_site(item[3]) for item in pontuados[:limite]]
+
+
 @app.post("/cadastro")
 def cadastrar(dados: DadosCadastro):
     nome = dados.nome.strip()
