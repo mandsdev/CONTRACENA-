@@ -1077,7 +1077,7 @@ def listar_matches(usuario: UsuarioLogado):
 
 
 @app.post("/matches/{outro_id}")
-def dar_match(outro_id: int, usuario: UsuarioLogado):
+async def dar_match(outro_id: int, usuario: UsuarioLogado):
     if outro_id == usuario["id"]:
         raise HTTPException(status_code=400, detail="Você não pode dar match em você mesma.")
 
@@ -1086,9 +1086,9 @@ def dar_match(outro_id: int, usuario: UsuarioLogado):
         if not outro or outro_id in ids_bloqueados(conexao, usuario["id"]):
             raise HTTPException(status_code=404, detail="Pessoa não encontrada")
 
-        conexao.execute(
+        nova_curtida = conexao.execute(
             "INSERT OR IGNORE INTO curtidas (de_id, para_id) VALUES (?, ?)", (usuario["id"], outro_id)
-        )
+        ).rowcount
 
         if outro["teste"]:
             conexao.execute(
@@ -1099,6 +1099,8 @@ def dar_match(outro_id: int, usuario: UsuarioLogado):
             "SELECT 1 FROM curtidas WHERE de_id = ? AND para_id = ?", (outro_id, usuario["id"])
         ).fetchone()
 
+    if reciproco and nova_curtida and not outro["teste"]:
+        await enviar_para_usuario(outro_id, {"tipo": "match", "pessoa": pessoa_resumida(usuario)})
     return {"match": bool(reciproco)}
 
 
@@ -1175,19 +1177,27 @@ def salvar_mensagem(de_id, para_id, texto):
         return conexao.execute("SELECT * FROM mensagens WHERE id = ?", (cursor.lastrowid,)).fetchone()
 
 
-async def avisar_pelo_websocket(usuario_id, conversa_com, linha):
+async def enviar_para_usuario(usuario_id, aviso):
     for websocket in list(conexoes_abertas.get(usuario_id, set())):
         try:
-            await websocket.send_json(
-                {"tipo": "mensagem", "conversaCom": conversa_com, "mensagem": mensagem_para_site(linha, usuario_id)}
-            )
+            await websocket.send_json(aviso)
         except Exception:
             conexoes_abertas.get(usuario_id, set()).discard(websocket)
 
 
+async def avisar_pelo_websocket(usuario_id, conversa_com, linha, remetente=None):
+    aviso = {"tipo": "mensagem", "conversaCom": conversa_com, "mensagem": mensagem_para_site(linha, usuario_id)}
+    if remetente:
+        aviso["de"] = remetente
+    await enviar_para_usuario(usuario_id, aviso)
+
+
 async def entregar(linha):
-    await avisar_pelo_websocket(linha["de_id"], linha["para_id"], linha)
-    await avisar_pelo_websocket(linha["para_id"], linha["de_id"], linha)
+    with conectar() as conexao:
+        autor = conexao.execute("SELECT * FROM usuarios WHERE id = ?", (linha["de_id"],)).fetchone()
+    remetente = pessoa_resumida(autor) if autor else None
+    await avisar_pelo_websocket(linha["de_id"], linha["para_id"], linha, remetente)
+    await avisar_pelo_websocket(linha["para_id"], linha["de_id"], linha, remetente)
 
 
 async def responder_como_perfil_de_teste(perfil_id, usuario_id):
