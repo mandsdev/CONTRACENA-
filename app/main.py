@@ -13,7 +13,6 @@ import math
 import urllib.parse
 from datetime import datetime, timezone
 from typing import Annotated, Any
-from pathlib import Path
 
 import httpx
 from fastapi import BackgroundTasks, Depends, FastAPI, Header, HTTPException, Request, WebSocket, WebSocketDisconnect
@@ -23,6 +22,7 @@ from pydantic import BaseModel
 
 from app.correio import enviar_email
 from app.database import (
+    PASTA_DOS_DADOS,
     conectar,
     contar_titulos,
     criar_tabelas,
@@ -43,6 +43,12 @@ FOTO_URL = "https://image.tmdb.org/t/p/w185"
 GENEROS_ESCONDIDOS = ("Cinema TV",)
 
 MOSTRAR_DOCUMENTACAO = os.getenv("MOSTRAR_DOCUMENTACAO", "sim").lower() == "sim"
+CRIAR_PERFIS_DE_TESTE = os.getenv("CRIAR_PERFIS_DE_TESTE", "sim").lower() == "sim"
+ENDERECOS_PERMITIDOS = [
+    endereco.strip().rstrip("/")
+    for endereco in os.getenv("ENDERECO_DO_SITE", "").split(",")
+    if endereco.strip().startswith("https://")
+]
 
 app = FastAPI(
     title="Contracena API",
@@ -69,6 +75,7 @@ async def colocar_cabecalhos_de_seguranca(request: Request, chamar_rota):
 
 app.add_middleware(
     CORSMiddleware,
+    allow_origins=ENDERECOS_PERMITIDOS,
     allow_origin_regex=r"http://(localhost|127\.0\.0\.1)(:\d+)?",
     allow_methods=["GET", "POST", "PUT", "DELETE"],
     allow_headers=["*"],
@@ -93,7 +100,8 @@ def preparar_banco():
     estado["importando"] = True
     try:
         importar_tudo()
-        criar_perfis_teste()
+        if CRIAR_PERFIS_DE_TESTE:
+            criar_perfis_teste()
         salvar_configuracao("versao_do_catalogo", VERSAO_DO_CATALOGO)
     finally:
         estado["importando"] = False
@@ -746,7 +754,7 @@ async def excluir_conta(dados: ConfirmacaoDeSenha, usuario: UsuarioLogado):
     return {"ok": True}
 
 
-PASTA_DAS_IMAGENS = Path(__file__).resolve().parent.parent / "data" / "imagens"
+PASTA_DAS_IMAGENS = PASTA_DOS_DADOS / "imagens"
 TAMANHO_MAXIMO_DA_IMAGEM = 2 * 1024 * 1024
 NOME_DE_IMAGEM_VALIDO = re.compile(r"^[a-f0-9]{32}\.jpg$")
 TIPOS_DE_IMAGEM = {"foto", "banner"}

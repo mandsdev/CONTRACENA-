@@ -1,13 +1,19 @@
+import os
 import sqlite3
 from contextlib import contextmanager
 from pathlib import Path
 
-CAMINHO_BANCO = Path(__file__).resolve().parent.parent / "data" / "contracena.db"
+from dotenv import load_dotenv
+
+load_dotenv()
+
+PASTA_DOS_DADOS = Path(os.getenv("PASTA_DOS_DADOS") or Path(__file__).resolve().parent.parent / "data")
+CAMINHO_BANCO = PASTA_DOS_DADOS / "contracena.db"
 
 
 @contextmanager
 def conectar():
-    CAMINHO_BANCO.parent.mkdir(exist_ok=True)
+    CAMINHO_BANCO.parent.mkdir(parents=True, exist_ok=True)
     conexao = sqlite3.connect(CAMINHO_BANCO, timeout=30)
     conexao.row_factory = sqlite3.Row
     conexao.execute("PRAGMA foreign_keys = ON")

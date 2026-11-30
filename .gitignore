@@ -6,3 +6,4 @@ data/imagens/
 data/*.log
 .venv-1/
 .vscode/
+data/*.db-*
