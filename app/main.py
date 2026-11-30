@@ -16,7 +16,7 @@ from typing import Annotated, Any
 from pathlib import Path
 
 import httpx
-from fastapi import BackgroundTasks, Depends, FastAPI, Header, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi import BackgroundTasks, Depends, FastAPI, Header, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel
@@ -33,7 +33,7 @@ from app.database import (
 from app.importar import VERSAO_DO_CATALOGO, atualizar_catalogo, importar_tudo, salvar_do_tmdb
 from app.match import calcular_sintonia, perfil_de_generos
 from app.perfis_teste import criar_perfis_teste
-from app.seguranca import conferir_senha, gerar_hash, novo_token
+from app.seguranca import conferir_senha, gerar_hash, novo_token, precisa_refazer_o_hash, problema_na_senha
 from app.tmdb import IMAGEM_URL, chave_configurada, pedir
 
 UM_DIA = 60 * 60 * 24
@@ -42,7 +42,30 @@ ADMINS = {email.strip().lower() for email in os.getenv("ADMINS", "").split(",") 
 FOTO_URL = "https://image.tmdb.org/t/p/w185"
 GENEROS_ESCONDIDOS = ("Cinema TV",)
 
-app = FastAPI(title="Contracena API")
+MOSTRAR_DOCUMENTACAO = os.getenv("MOSTRAR_DOCUMENTACAO", "sim").lower() == "sim"
+
+app = FastAPI(
+    title="Contracena API",
+    docs_url="/docs" if MOSTRAR_DOCUMENTACAO else None,
+    redoc_url="/redoc" if MOSTRAR_DOCUMENTACAO else None,
+    openapi_url="/openapi.json" if MOSTRAR_DOCUMENTACAO else None,
+)
+
+CABECALHOS_DE_SEGURANCA = {
+    "X-Content-Type-Options": "nosniff",
+    "X-Frame-Options": "DENY",
+    "Referrer-Policy": "strict-origin-when-cross-origin",
+    "Permissions-Policy": "camera=(), microphone=(), geolocation=()",
+}
+
+
+@app.middleware("http")
+async def colocar_cabecalhos_de_seguranca(request: Request, chamar_rota):
+    resposta = await chamar_rota(request)
+    for nome, valor in CABECALHOS_DE_SEGURANCA.items():
+        resposta.headers.setdefault(nome, valor)
+    return resposta
+
 
 app.add_middleware(
     CORSMiddleware,
@@ -52,6 +75,11 @@ app.add_middleware(
 )
 
 criar_tabelas()
+
+if ler_configuracao("sessoes_com_hash", "nao") != "sim":
+    with conectar() as _conexao:
+        _conexao.execute("DELETE FROM sessoes")
+    salvar_configuracao("sessoes_com_hash", "sim")
 
 with conectar() as _conexao:
     _conexao.execute(
@@ -270,7 +298,7 @@ def listar_filmes(
     colunas = {"nota": "t.nota", "recentes": "t.lancamento"}
     coluna = colunas.get(ordem, "t.popularidade")
     sql += f" GROUP BY t.id ORDER BY {coluna} DESC LIMIT ?"
-    valores.append(min(limite, 100))
+    valores.append(max(1, min(limite, 100)))
 
     with conectar() as conexao:
         linhas = conexao.execute(sql, valores).fetchall()
@@ -429,7 +457,8 @@ def usuario_para_site(conexao, usuario):
 def abrir_sessao(conexao, usuario):
     token = novo_token()
     conexao.execute(
-        "INSERT INTO sessoes (token, usuario_id, ultimo_uso) VALUES (?, ?, ?)", (token, usuario["id"], time.time())
+        "INSERT INTO sessoes (token, usuario_id, ultimo_uso) VALUES (?, ?, ?)",
+        (hash_do_token(token), usuario["id"], time.time()),
     )
     return {"token": token, "usuario": usuario_para_site(conexao, usuario)}
 
@@ -442,6 +471,7 @@ def usuario_pelo_token(token):
     if not token:
         return None
     agora = time.time()
+    token = hash_do_token(token)
     with conectar() as conexao:
         linha = conexao.execute(
             """
@@ -522,8 +552,9 @@ def cadastrar(dados: DadosCadastro):
         raise HTTPException(status_code=400, detail="Digite o seu nome.")
     if "@" not in email or "." not in email.split("@")[-1]:
         raise HTTPException(status_code=400, detail="Digite um e-mail válido.")
-    if len(dados.senha) < 6:
-        raise HTTPException(status_code=400, detail="A senha precisa ter pelo menos 6 caracteres.")
+    problema = problema_na_senha(dados.senha, email)
+    if problema:
+        raise HTTPException(status_code=400, detail=problema)
     if not dados.aceitouTermos:
         raise HTTPException(
             status_code=400,
@@ -633,8 +664,9 @@ def esqueci_a_senha(dados: PedidoDeNovaSenha, tarefas: BackgroundTasks):
 
 @app.post("/senha/redefinir")
 def redefinir_a_senha(dados: NovaSenha):
-    if len(dados.senha) < 6:
-        raise HTTPException(status_code=400, detail="A senha precisa ter pelo menos 6 caracteres.")
+    problema = problema_na_senha(dados.senha)
+    if problema:
+        raise HTTPException(status_code=400, detail=problema)
 
     with conectar() as conexao:
         pedido = conexao.execute(
@@ -655,6 +687,9 @@ def redefinir_a_senha(dados: NovaSenha):
         return abrir_sessao(conexao, usuario)
 
 
+HASH_DE_MENTIRA = gerar_hash(secrets.token_urlsafe(16))
+
+
 @app.post("/login")
 def entrar(dados: DadosLogin):
     email = dados.email.strip().lower()
@@ -665,12 +700,17 @@ def entrar(dados: DadosLogin):
         )
     with conectar() as conexao:
         usuario = conexao.execute("SELECT * FROM usuarios WHERE email = ?", (email,)).fetchone()
-        if not usuario or not conferir_senha(dados.senha, usuario["senha_hash"]):
+        senha_certa = conferir_senha(dados.senha, usuario["senha_hash"] if usuario else HASH_DE_MENTIRA)
+        if not usuario or not senha_certa:
             anotar_tentativa_errada(email)
             raise HTTPException(status_code=401, detail="E-mail ou senha incorretos.")
         if usuario["suspenso_em"]:
             raise HTTPException(status_code=403, detail=mensagem_de_conta_suspensa())
         limpar_tentativas(email)
+        if precisa_refazer_o_hash(usuario["senha_hash"]):
+            conexao.execute(
+                "UPDATE usuarios SET senha_hash = ? WHERE id = ?", (gerar_hash(dados.senha), usuario["id"])
+            )
         return abrir_sessao(conexao, usuario)
 
 
@@ -684,7 +724,7 @@ def quem_sou_eu(usuario: UsuarioLogado):
 def sair(usuario: UsuarioLogado, authorization: Annotated[str | None, Header()] = None):
     token = (authorization or "").removeprefix("Bearer ").strip()
     with conectar() as conexao:
-        conexao.execute("DELETE FROM sessoes WHERE token = ?", (token,))
+        conexao.execute("DELETE FROM sessoes WHERE token = ?", (hash_do_token(token),))
     return {"ok": True}
 
 
@@ -1913,14 +1953,26 @@ def reativar_conta(usuario_id: int, admin: AdminLogado):
     return {"ok": True}
 
 
+async def ler_token_do_websocket(websocket: WebSocket):
+    try:
+        texto = await asyncio.wait_for(websocket.receive_text(), timeout=10)
+        dados = json.loads(texto)
+    except (TimeoutError, ValueError, WebSocketDisconnect):
+        return ""
+    if isinstance(dados, dict) and dados.get("tipo") == "entrar" and isinstance(dados.get("token"), str):
+        return dados["token"]
+    return ""
+
+
 @app.websocket("/ws")
-async def canal_em_tempo_real(websocket: WebSocket, token: str = ""):
-    usuario = usuario_pelo_token(token)
+async def canal_em_tempo_real(websocket: WebSocket):
+    await websocket.accept()
+    usuario = usuario_pelo_token(await ler_token_do_websocket(websocket))
     if not usuario or usuario["suspenso_em"]:
-        await websocket.close(code=1008)
+        with contextlib.suppress(Exception):
+            await websocket.close(code=1008)
         return
 
-    await websocket.accept()
     conexoes_abertas.setdefault(usuario["id"], set()).add(websocket)
     try:
         while True:
