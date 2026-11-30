@@ -13,3 +13,4 @@ uvicorn app.main:app --reload
 ```
 
 A chave do TMDB fica no arquivo `.env` (veja `.env.example`).
+# CONTRACENA-
