@@ -1,5 +1,7 @@
 import os
+import re
 import sqlite3
+import unicodedata
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -164,12 +166,14 @@ def criar_tabelas():
             """
         )
         adicionar_colunas_que_faltam(conexao)
+        preencher_nomes_de_usuario(conexao)
         criar_indices(conexao)
         conexao.commit()
         conexao.execute("PRAGMA journal_mode = WAL")
 
 
 INDICES = [
+    "CREATE UNIQUE INDEX IF NOT EXISTS usuarios_usuario ON usuarios (usuario)",
     "CREATE INDEX IF NOT EXISTS favoritos_titulo ON favoritos (titulo_id)",
     "CREATE INDEX IF NOT EXISTS curtidas_para ON curtidas (para_id)",
     "CREATE INDEX IF NOT EXISTS mensagens_para ON mensagens (para_id, de_id)",
@@ -198,6 +202,9 @@ COLUNAS_NOVAS_DE_USUARIOS = {
     "destaques": "TEXT NOT NULL DEFAULT '[]'",
     "termos_aceitos_em": "TEXT",
     "suspenso_em": "TEXT",
+    "mostrar_sessoes": "INTEGER NOT NULL DEFAULT 0",
+    "usuario": "TEXT",
+    "nascimento": "TEXT",
 }
 
 COLUNAS_NOVAS = {
@@ -211,7 +218,47 @@ COLUNAS_NOVAS = {
     },
     "titulo_traducoes": {"poster": "TEXT"},
     "titulos": {"classificacao": "TEXT"},
+    "salas": {"publica": "INTEGER NOT NULL DEFAULT 0"},
 }
+
+
+NOMES_DE_USUARIO_RESERVADOS = {
+    "admin",
+    "administrador",
+    "api",
+    "contracena",
+    "moderacao",
+    "moderador",
+    "root",
+    "sistema",
+    "suporte",
+}
+
+
+def base_do_nome_de_usuario(nome):
+    sem_acento = unicodedata.normalize("NFKD", (nome or "").replace("(teste)", ""))
+    texto = "".join(letra for letra in sem_acento if not unicodedata.combining(letra)).lower()
+    texto = re.sub(r"[^a-z0-9]+", "_", texto).strip("_")[:16].strip("_")
+    return texto if len(texto) >= 3 else f"{texto}_cine".strip("_")
+
+
+def nome_de_usuario_livre(conexao, nome):
+    base = base_do_nome_de_usuario(nome)
+    candidato = base
+    numero = 1
+    while candidato in NOMES_DE_USUARIO_RESERVADOS or conexao.execute(
+        "SELECT 1 FROM usuarios WHERE usuario = ?", (candidato,)
+    ).fetchone():
+        numero += 1
+        candidato = f"{base}{numero}"
+    return candidato
+
+
+def preencher_nomes_de_usuario(conexao):
+    for linha in conexao.execute("SELECT id, nome FROM usuarios WHERE usuario IS NULL ORDER BY id").fetchall():
+        conexao.execute(
+            "UPDATE usuarios SET usuario = ? WHERE id = ?", (nome_de_usuario_livre(conexao, linha["nome"]), linha["id"])
+        )
 
 
 def adicionar_colunas_que_faltam(conexao):

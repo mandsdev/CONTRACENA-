@@ -12,8 +12,9 @@ import time
 import math
 import unicodedata
 import urllib.parse
+from concurrent.futures import ThreadPoolExecutor
 from difflib import SequenceMatcher, get_close_matches
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from typing import Annotated, Any
 
 import httpx
@@ -24,6 +25,7 @@ from pydantic import BaseModel
 
 from app.correio import enviar_email
 from app.database import (
+    NOMES_DE_USUARIO_RESERVADOS,
     PASTA_DOS_DADOS,
     conectar,
     contar_titulos,
@@ -48,6 +50,7 @@ from app.importar import (
     ORDEM_DAS_CLASSIFICACOES,
     VERSAO_DO_CATALOGO,
     atualizar_catalogo,
+    classificacao_do_tmdb,
     guardar_traducao_do_tmdb,
     importar_tudo,
     preencher_classificacoes,
@@ -532,6 +535,9 @@ class DadosCadastro(BaseModel):
     senha: str
     generos: list[str] = []
     aceitouTermos: bool = False
+    mostrarSessoes: bool = False
+    usuario: str = ""
+    nascimento: str = ""
 
 
 class DadosLogin(BaseModel):
@@ -569,6 +575,8 @@ def perfil_publico(conexao, usuario):
     return {
         "id": usuario["id"],
         "nome": usuario["nome"],
+        "usuario": usuario["usuario"],
+        "idade": idade_de(usuario["nascimento"]),
         "teste": bool(usuario["teste"]),
         "generos": [linha["genero"] for linha in generos],
         "fotoUrl": caminho_da_imagem(usuario["foto"]),
@@ -586,7 +594,13 @@ def eh_admin(usuario):
 
 
 def usuario_para_site(conexao, usuario):
-    return {**perfil_publico(conexao, usuario), "email": usuario["email"], "admin": eh_admin(usuario)}
+    return {
+        **perfil_publico(conexao, usuario),
+        "email": usuario["email"],
+        "admin": eh_admin(usuario),
+        "mostrarSessoes": bool(usuario["mostrar_sessoes"]),
+        "nascimento": usuario["nascimento"],
+    }
 
 
 def abrir_sessao(conexao, usuario):
@@ -678,6 +692,46 @@ def limpar_tentativas(email):
 UsuarioLogado = Annotated[dict, Depends(usuario_logado)]
 
 
+TEMPO_DO_CACHE_DE_PARECIDOS = 24 * 60 * 60
+FAVORITOS_USADOS_NA_RECOMENDACAO = 15
+NOTA_MINIMA_RECOMENDADA = 6.0
+CLASSIFICACAO_PADRAO_SEM_FAVORITOS = "14"
+cache_de_parecidos: dict[int, tuple[float, list[int]]] = {}
+
+
+def parecidos_no_tmdb(titulo_id, tmdb_id, tipo):
+    guardado = cache_de_parecidos.get(titulo_id)
+    if guardado and time.time() - guardado[0] < TEMPO_DO_CACHE_DE_PARECIDOS:
+        return guardado[1]
+    caminho = f"/movie/{tmdb_id}/recommendations" if tipo == "filme" else f"/tv/{tmdb_id}/recommendations"
+    try:
+        resultados = pedir(caminho)["results"]
+    except Exception:
+        return guardado[1] if guardado else []
+    ids = []
+    with conectar() as conexao:
+        for item in resultados:
+            novo_id = salvar_do_tmdb(conexao, item, tipo)
+            if novo_id:
+                ids.append(novo_id)
+    cache_de_parecidos[titulo_id] = (time.time(), ids)
+    return ids
+
+
+def completar_classificacao(linha):
+    try:
+        classificacao = classificacao_do_tmdb(linha["tmdb_id"], linha["tipo"])
+    except Exception:
+        return None
+    with conectar() as conexao:
+        conexao.execute("UPDATE titulos SET classificacao = ? WHERE id = ?", (classificacao, linha["id"]))
+    return classificacao
+
+
+def nivel_da_classificacao(classificacao):
+    return ORDEM_DAS_CLASSIFICACOES.index(classificacao) if classificacao in ORDEM_DAS_CLASSIFICACOES else None
+
+
 @app.get("/recomendacoes")
 def recomendar_titulos(usuario: UsuarioLogado, limite: int = 20):
     limite = max(1, min(limite, 50))
@@ -686,6 +740,13 @@ def recomendar_titulos(usuario: UsuarioLogado, limite: int = 20):
             linha["genero"]
             for linha in conexao.execute("SELECT genero FROM usuario_generos WHERE usuario_id = ?", (usuario["id"],))
         ]
+        favoritos = conexao.execute(
+            """SELECT t.id, t.tmdb_id, t.tipo, t.classificacao FROM favoritos f
+            JOIN titulos t ON t.id = f.titulo_id
+            WHERE f.usuario_id = ?
+            ORDER BY f.criado_em DESC""",
+            (usuario["id"],),
+        ).fetchall()
         generos_dos_favoritos = [
             linha["nome"]
             for linha in conexao.execute(
@@ -696,35 +757,71 @@ def recomendar_titulos(usuario: UsuarioLogado, limite: int = 20):
                 (usuario["id"],),
             )
         ]
-        perfil = perfil_de_generos(generos_dos_favoritos, generos_escolhidos)
-        if not perfil:
-            return []
+    perfil = perfil_de_generos(generos_dos_favoritos, generos_escolhidos)
+    if not perfil and not favoritos:
+        return []
 
-        linhas = conexao.execute(
-            SELECT_TITULOS
-            + " WHERE NOT EXISTS (SELECT 1 FROM favoritos f WHERE f.usuario_id = ? AND f.titulo_id = t.id)"
-            + " GROUP BY t.id",
-            (usuario["id"],),
-        ).fetchall()
+    ids_favoritos = {linha["id"] for linha in favoritos}
+    niveis_dos_favoritos = [
+        nivel for nivel in (nivel_da_classificacao(f["classificacao"]) for f in favoritos) if nivel is not None
+    ]
+    teto = (
+        max(niveis_dos_favoritos)
+        if niveis_dos_favoritos
+        else ORDEM_DAS_CLASSIFICACOES.index(CLASSIFICACAO_PADRAO_SEM_FAVORITOS)
+    )
 
-        pontuados = []
-        for linha in linhas:
-            generos = set(linha["generos"].split(",")) if linha["generos"] else set()
-            comuns = set(perfil) & generos
-            produto = sum(perfil[genero] for genero in comuns)
-            tamanho_do_perfil = math.sqrt(sum(peso**2 for peso in perfil.values()))
-            tamanho_dos_generos = math.sqrt(len(generos))
-            semelhanca = (
-                produto / (tamanho_do_perfil * tamanho_dos_generos)
-                if tamanho_do_perfil and tamanho_dos_generos
-                else 0
-            )
-            if semelhanca <= 0:
+    pontos_do_tmdb: dict[int, float] = {}
+    usados = favoritos[:FAVORITOS_USADOS_NA_RECOMENDACAO]
+    if usados and chave_configurada():
+        with ThreadPoolExecutor(max_workers=5) as executor:
+            listas = executor.map(lambda f: parecidos_no_tmdb(f["id"], f["tmdb_id"], f["tipo"]), usados)
+            for lista in listas:
+                for posicao, titulo_id in enumerate(lista):
+                    pontos_do_tmdb[titulo_id] = pontos_do_tmdb.get(titulo_id, 0) + 1 / (1 + posicao * 0.1)
+    maior_pontuacao = max(pontos_do_tmdb.values(), default=0) or 1
+
+    tamanho_do_perfil = math.sqrt(sum(peso**2 for peso in perfil.values()))
+    with conectar() as conexao:
+        linhas = conexao.execute(SELECT_TITULOS + " GROUP BY t.id").fetchall()
+
+    pontuados = []
+    for linha in linhas:
+        if linha["id"] in ids_favoritos:
+            continue
+        if (linha["nota"] or 0) < NOTA_MINIMA_RECOMENDADA:
+            continue
+        nivel = nivel_da_classificacao(linha["classificacao"])
+        if nivel is not None and nivel > teto:
+            continue
+        generos = set(linha["generos"].split(",")) if linha["generos"] else set()
+        produto = sum(perfil[genero] for genero in set(perfil) & generos)
+        semelhanca = (
+            produto / (tamanho_do_perfil * math.sqrt(len(generos))) if tamanho_do_perfil and generos else 0
+        )
+        do_tmdb = pontos_do_tmdb.get(linha["id"], 0) / maior_pontuacao
+        if semelhanca <= 0 and do_tmdb <= 0:
+            continue
+        nota = 0.55 * do_tmdb + 0.3 * semelhanca + 0.15 * (linha["nota"] or 0) / 10
+        pontuados.append((nota, linha))
+
+    pontuados.sort(key=lambda item: item[0], reverse=True)
+
+    escolhidos = []
+    sem_classificacao = []
+    for _, linha in pontuados:
+        if len(escolhidos) >= limite:
+            break
+        if linha["classificacao"] is None:
+            sem_classificacao.append(linha)
+            if len(sem_classificacao) > 30:
                 continue
-            pontuados.append((semelhanca, linha["popularidade"] or 0, linha["nota"] or 0, linha))
-
-        pontuados.sort(key=lambda item: (item[0], item[1], item[2]), reverse=True)
-        return [titulo_para_site(item[3]) for item in pontuados[:limite]]
+            classificacao = completar_classificacao(linha)
+            nivel = nivel_da_classificacao(classificacao)
+            if nivel is not None and nivel > teto:
+                continue
+        escolhidos.append(linha)
+    return [titulo_para_site(linha) for linha in escolhidos]
 
 
 @app.post("/cadastro")
@@ -745,13 +842,21 @@ def cadastrar(dados: DadosCadastro):
             detail="Para criar a conta, confirme que tem 18 anos ou mais e que aceita os Termos de uso e a Política de privacidade.",
         )
 
+    nome_de_usuario = normalizar_nome_de_usuario(dados.usuario)
+    problema = problema_no_nome_de_usuario(nome_de_usuario) or problema_no_nascimento(dados.nascimento)
+    if problema:
+        raise HTTPException(status_code=400, detail=problema)
+
     with conectar() as conexao:
         if conexao.execute("SELECT 1 FROM usuarios WHERE email = ?", (email,)).fetchone():
             raise HTTPException(status_code=409, detail="Já existe uma conta com esse e-mail.")
+        if nome_de_usuario_em_uso(conexao, nome_de_usuario):
+            raise HTTPException(status_code=409, detail="Esse nome de usuário já está em uso.")
 
         cursor = conexao.execute(
-            "INSERT INTO usuarios (nome, email, senha_hash, termos_aceitos_em) VALUES (?, ?, ?, CURRENT_TIMESTAMP)",
-            (nome, email, gerar_hash(dados.senha)),
+            """INSERT INTO usuarios (nome, email, senha_hash, termos_aceitos_em, mostrar_sessoes, usuario, nascimento)
+            VALUES (?, ?, ?, CURRENT_TIMESTAMP, ?, ?, ?)""",
+            (nome, email, gerar_hash(dados.senha), int(dados.mostrarSessoes), nome_de_usuario, dados.nascimento),
         )
         for genero in dados.generos:
             conexao.execute(
@@ -933,6 +1038,62 @@ TAMANHO_MAXIMO_DA_IMAGEM = 2 * 1024 * 1024
 NOME_DE_IMAGEM_VALIDO = re.compile(r"^[a-f0-9]{32}\.jpg$")
 TIPOS_DE_IMAGEM = {"foto", "banner"}
 
+NOME_DE_USUARIO_VALIDO = re.compile(r"^[a-z0-9_.]{3,20}$")
+
+
+def normalizar_nome_de_usuario(texto):
+    return (texto or "").strip().lstrip("@").lower()
+
+
+def problema_no_nome_de_usuario(usuario):
+    if not NOME_DE_USUARIO_VALIDO.match(usuario):
+        return "O nome de usuário precisa ter de 3 a 20 caracteres, usando só letras, números, _ e ponto."
+    if usuario.startswith(".") or usuario.endswith(".") or ".." in usuario:
+        return "O nome de usuário não pode começar nem terminar com ponto, nem ter dois pontos seguidos."
+    if usuario in NOMES_DE_USUARIO_RESERVADOS:
+        return "Esse nome de usuário não pode ser usado."
+    return None
+
+
+def nome_de_usuario_em_uso(conexao, usuario, menos_o_id=None):
+    return bool(
+        conexao.execute(
+            "SELECT 1 FROM usuarios WHERE usuario = ? AND id != ?", (usuario, menos_o_id or 0)
+        ).fetchone()
+    )
+
+
+def idade_de(nascimento):
+    try:
+        data = date.fromisoformat(nascimento or "")
+    except ValueError:
+        return None
+    hoje = date.today()
+    return hoje.year - data.year - ((hoje.month, hoje.day) < (data.month, data.day))
+
+
+def problema_no_nascimento(nascimento):
+    idade = idade_de(nascimento)
+    if idade is None or idade > 120 or idade < 0:
+        return "Digite uma data de nascimento válida."
+    if idade < 18:
+        return "O Contracena é só para maiores de 18 anos."
+    return None
+
+
+@app.get("/usuarios/disponivel")
+def nome_de_usuario_disponivel(usuario: str, authorization: Annotated[str | None, Header()] = None):
+    nome = normalizar_nome_de_usuario(usuario)
+    problema = problema_no_nome_de_usuario(nome)
+    if problema:
+        return {"disponivel": False, "motivo": problema}
+    eu = usuario_pelo_token(authorization.removeprefix("Bearer ").strip()) if authorization else None
+    with conectar() as conexao:
+        if nome_de_usuario_em_uso(conexao, nome, eu["id"] if eu else None):
+            return {"disponivel": False, "motivo": "Esse nome de usuário já está em uso."}
+    return {"disponivel": True, "motivo": None}
+
+
 LIMITES_DO_PERFIL = {"nome": 40, "bio": 300, "cidade": 60, "pronomes": 20}
 MAXIMO_DE_DESTAQUES = 4
 
@@ -943,6 +1104,8 @@ class DadosDoPerfil(BaseModel):
     cidade: str = ""
     pronomes: str = ""
     destaques: list[int] = []
+    usuario: str | None = None
+    nascimento: str | None = None
 
 
 class NovaImagem(BaseModel):
@@ -983,9 +1146,49 @@ def atualizar_perfil(dados: DadosDoPerfil, usuario: UsuarioLogado):
         if any(i not in favoritos for i in destaques):
             raise HTTPException(status_code=400, detail="Os destaques precisam estar nos seus favoritos.")
 
+        nome_de_usuario = usuario["usuario"]
+        if dados.usuario is not None:
+            nome_de_usuario = normalizar_nome_de_usuario(dados.usuario)
+            problema = problema_no_nome_de_usuario(nome_de_usuario)
+            if problema:
+                raise HTTPException(status_code=400, detail=problema)
+            if nome_de_usuario_em_uso(conexao, nome_de_usuario, usuario["id"]):
+                raise HTTPException(status_code=409, detail="Esse nome de usuário já está em uso.")
+
+        nascimento = usuario["nascimento"]
+        if dados.nascimento:
+            problema = problema_no_nascimento(dados.nascimento)
+            if problema:
+                raise HTTPException(status_code=400, detail=problema)
+            nascimento = dados.nascimento
+
         conexao.execute(
-            "UPDATE usuarios SET nome = ?, bio = ?, cidade = ?, pronomes = ?, destaques = ? WHERE id = ?",
-            (campos["nome"], campos["bio"], campos["cidade"], campos["pronomes"], json.dumps(destaques), usuario["id"]),
+            """UPDATE usuarios SET nome = ?, bio = ?, cidade = ?, pronomes = ?, destaques = ?, usuario = ?, nascimento = ?
+            WHERE id = ?""",
+            (
+                campos["nome"],
+                campos["bio"],
+                campos["cidade"],
+                campos["pronomes"],
+                json.dumps(destaques),
+                nome_de_usuario,
+                nascimento,
+                usuario["id"],
+            ),
+        )
+        atualizado = conexao.execute("SELECT * FROM usuarios WHERE id = ?", (usuario["id"],)).fetchone()
+        return usuario_para_site(conexao, atualizado)
+
+
+class DadosDePrivacidade(BaseModel):
+    mostrarSessoes: bool
+
+
+@app.put("/eu/privacidade")
+def atualizar_privacidade(dados: DadosDePrivacidade, usuario: UsuarioLogado):
+    with conectar() as conexao:
+        conexao.execute(
+            "UPDATE usuarios SET mostrar_sessoes = ? WHERE id = ?", (int(dados.mostrarSessoes), usuario["id"])
         )
         atualizado = conexao.execute("SELECT * FROM usuarios WHERE id = ?", (usuario["id"],)).fetchone()
         return usuario_para_site(conexao, atualizado)
@@ -1177,6 +1380,9 @@ def desfavoritar(titulo_id: int, usuario: UsuarioLogado):
     return {"ok": True}
 
 
+SINTONIA_MINIMA = 30
+
+
 @app.get("/matches")
 def listar_matches(usuario: UsuarioLogado):
     with conectar() as conexao:
@@ -1214,16 +1420,19 @@ def listar_matches(usuario: UsuarioLogado):
         bloqueados = ids_bloqueados(conexao, usuario["id"])
 
         resultados = []
-        for outro in conexao.execute("SELECT * FROM usuarios WHERE id != ?", (usuario["id"],)).fetchall():
+        consulta = "SELECT * FROM usuarios WHERE id != ? AND suspenso_em IS NULL"
+        if not usuario["teste"]:
+            consulta += " AND teste = 0"
+        for outro in conexao.execute(consulta, (usuario["id"],)).fetchall():
             if outro["id"] in bloqueados:
                 continue
             favs, perfil_outro = perfil(outro["id"])
             sintonia = calcular_sintonia(meus_favoritos, meu_perfil, favs, perfil_outro)
-            if sintonia <= 0:
-                continue
-            em_comum = sorted(meus_favoritos & favs, key=lambda i: popularidade.get(i, 0), reverse=True)
             voce_curtiu = (usuario["id"], outro["id"]) in curtidas
             curtiu_voce = (outro["id"], usuario["id"]) in curtidas
+            if sintonia < SINTONIA_MINIMA and not (voce_curtiu or curtiu_voce):
+                continue
+            em_comum = sorted(meus_favoritos & favs, key=lambda i: popularidade.get(i, 0), reverse=True)
             resultados.append(
                 {
                     "usuario": {
@@ -1624,6 +1833,7 @@ presencas: dict[str, dict[WebSocket, dict]] = {}
 class NovaSala(BaseModel):
     link: str
     titulo: str = ""
+    publica: bool | None = None
 
 
 class NovaMensagemDaSala(BaseModel):
@@ -1691,6 +1901,12 @@ def pode_ver_sala(conexao, sala, usuario_id):
     return sala["dono_id"] == usuario_id or tem_match(conexao, sala["dono_id"], usuario_id)
 
 
+def sala_aparece_na_lista(conexao, sala, usuario_id):
+    if sala["dono_id"] == usuario_id:
+        return True
+    return bool(sala["publica"]) and tem_match(conexao, sala["dono_id"], usuario_id)
+
+
 def estado_da_sala(sala):
     return {
         "tocando": bool(sala["tocando"]),
@@ -1720,6 +1936,7 @@ def sala_para_site(conexao, sala):
         "tituloId": sala["titulo_id"],
         "dono": pessoa_resumida(dono),
         "ativa": bool(sala["ativa"]),
+        "publica": bool(sala["publica"]),
         "criadoEm": sala["criado_em"],
         "presentes": quem_esta_na_sala(sala["id"]),
     }
@@ -1748,6 +1965,8 @@ async def avisar_presenca(sala_id):
 
 
 async def avisar_matches_da_sala_nova(conexao, sala, dono):
+    if not sala["publica"]:
+        return
     resumo = sala_para_site(conexao, sala)
     matches = conexao.execute(
         """
@@ -1767,8 +1986,10 @@ async def avisar_matches_da_sala_nova(conexao, sala, dono):
                 conexoes_abertas.get(linha["id"], set()).discard(websocket)
 
 
-async def criar_sala(usuario, fonte, video_id, titulo, titulo_id=None):
+async def criar_sala(usuario, fonte, video_id, titulo, titulo_id=None, publica=None):
     sala_id = secrets.token_hex(4)
+    if publica is None:
+        publica = bool(usuario["mostrar_sessoes"])
     with conectar() as conexao:
         antigas = conexao.execute(
             "SELECT id FROM salas WHERE dono_id = ? AND ativa = 1", (usuario["id"],)
@@ -1776,10 +1997,19 @@ async def criar_sala(usuario, fonte, video_id, titulo, titulo_id=None):
         conexao.execute("UPDATE salas SET ativa = 0 WHERE dono_id = ? AND ativa = 1", (usuario["id"],))
         conexao.execute(
             """
-            INSERT INTO salas (id, dono_id, fonte, video_id, titulo, titulo_id, atualizado_em)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO salas (id, dono_id, fonte, video_id, titulo, titulo_id, atualizado_em, publica)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
             """,
-            (sala_id, usuario["id"], fonte, video_id, titulo[:LIMITE_DO_TITULO_DA_SALA], titulo_id, time.time()),
+            (
+                sala_id,
+                usuario["id"],
+                fonte,
+                video_id,
+                titulo[:LIMITE_DO_TITULO_DA_SALA],
+                titulo_id,
+                time.time(),
+                int(publica),
+            ),
         )
 
     with conectar() as conexao:
@@ -1821,7 +2051,7 @@ async def nova_sala(dados: NovaSala, usuario: UsuarioLogado):
         titulo = titulo or await asyncio.to_thread(titulo_do_youtube, video_id) or "Vídeo do YouTube"
     else:
         titulo = titulo or "Vídeo do Google Drive"
-    return await criar_sala(usuario, fonte, video_id, titulo)
+    return await criar_sala(usuario, fonte, video_id, titulo, publica=dados.publica)
 
 
 @app.post("/salas/trailer/{titulo_id}")
@@ -1856,7 +2086,7 @@ def listar_salas(usuario: UsuarioLogado):
         salas = conexao.execute(
             "SELECT * FROM salas WHERE ativa = 1 AND criado_em >= ? ORDER BY criado_em DESC", (limite,)
         ).fetchall()
-        visiveis = [sala_para_site(conexao, s) for s in salas if pode_ver_sala(conexao, s, usuario["id"])]
+        visiveis = [sala_para_site(conexao, s) for s in salas if sala_aparece_na_lista(conexao, s, usuario["id"])]
     visiveis.sort(key=lambda s: (s["dono"]["id"] == usuario["id"], len(s["presentes"])), reverse=True)
     return visiveis
 

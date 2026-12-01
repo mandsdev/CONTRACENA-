@@ -1,7 +1,7 @@
 import random
 import unicodedata
 
-from app.database import conectar
+from app.database import conectar, nome_de_usuario_livre
 from app.seguranca import gerar_hash
 
 SENHA_DOS_TESTES = "teste123"
@@ -31,8 +31,8 @@ def criar_perfis_teste(avisar=print):
                 continue
 
             cursor = conexao.execute(
-                "INSERT INTO usuarios (nome, email, senha_hash, teste) VALUES (?, ?, ?, 1)",
-                (f"{nome} (teste)", email, gerar_hash(SENHA_DOS_TESTES)),
+                "INSERT INTO usuarios (nome, email, senha_hash, teste, usuario) VALUES (?, ?, ?, 1, ?)",
+                (f"{nome} (teste)", email, gerar_hash(SENHA_DOS_TESTES), nome_de_usuario_livre(conexao, nome)),
             )
             usuario_id = cursor.lastrowid
 
