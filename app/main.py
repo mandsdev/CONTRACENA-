@@ -70,7 +70,7 @@ FOTO_URL = "https://image.tmdb.org/t/p/w185"
 GENEROS_ESCONDIDOS = ("Cinema TV",)
 
 MOSTRAR_DOCUMENTACAO = os.getenv("MOSTRAR_DOCUMENTACAO", "sim").lower() == "sim"
-CRIAR_PERFIS_DE_TESTE = os.getenv("CRIAR_PERFIS_DE_TESTE", "sim").lower() == "sim"
+CRIAR_PERFIS_DE_TESTE = os.getenv("CRIAR_PERFIS_DE_TESTE", "nao").lower() == "sim"
 ENDERECOS_PERMITIDOS = [
     endereco.strip().rstrip("/")
     for endereco in os.getenv("ENDERECO_DO_SITE", "").split(",")
@@ -488,7 +488,6 @@ def detalhes_filme(titulo_id: int):
 
     detalhes = titulo_para_site(linha)
     rotulo_direcao, rotulo_criacao = ROTULOS_DA_EQUIPE[idioma]
-    detalhes["genres"] = [genero["name"] for genero in dados.get("genres", [])] or detalhes["genres"]
     detalhes["cast"] = elenco
 
     if e_filme:
