@@ -1331,6 +1331,37 @@ def baixar_meus_dados(usuario: UsuarioLogado):
     )
 
 
+@app.get("/pessoas")
+def buscar_pessoas(busca: str, usuario: UsuarioLogado):
+    termo = busca.strip()
+    so_usuario = termo.startswith("@")
+    termo_do_usuario = normalizar_nome_de_usuario(termo)
+    if len(termo_do_usuario) < 2 and len(termo) < 2:
+        return []
+    condicoes = ["u.id != ?", "u.suspenso_em IS NULL"]
+    valores: list[str | int] = [usuario["id"]]
+    if not usuario["teste"]:
+        condicoes.append("u.teste = 0")
+    if so_usuario:
+        condicoes.append("u.usuario LIKE ?")
+        valores.append(f"{termo_do_usuario}%")
+    else:
+        condicoes.append("(u.usuario LIKE ? OR u.nome LIKE ?)")
+        valores.extend([f"{termo_do_usuario}%", f"%{termo}%"])
+    with conectar() as conexao:
+        bloqueados = ids_bloqueados(conexao, usuario["id"])
+        linhas = conexao.execute(
+            f"""SELECT u.* FROM usuarios u WHERE {" AND ".join(condicoes)}
+            ORDER BY u.usuario = ? DESC, u.usuario LIKE ? DESC, u.nome LIMIT 40""",
+            (*valores, termo_do_usuario, f"{termo_do_usuario}%"),
+        ).fetchall()
+        return [
+            {**pessoa_resumida(linha), "match": tem_match(conexao, usuario["id"], linha["id"])}
+            for linha in linhas
+            if linha["id"] not in bloqueados
+        ][:20]
+
+
 @app.get("/perfis/{outro_id}")
 def ver_perfil(outro_id: int, usuario: UsuarioLogado):
     with conectar() as conexao:
@@ -1438,6 +1469,7 @@ def listar_matches(usuario: UsuarioLogado):
                     "usuario": {
                         "id": outro["id"],
                         "nome": outro["nome"],
+                        "usuario": outro["usuario"],
                         "teste": bool(outro["teste"]),
                         "fotoUrl": caminho_da_imagem(outro["foto"]),
                         "generos": generos_escolhidos.get(outro["id"], []),
@@ -1651,6 +1683,7 @@ def listar_conversas(usuario: UsuarioLogado):
                     "usuario": {
                         "id": pessoa["id"],
                         "nome": pessoa["nome"],
+                        "usuario": pessoa["usuario"],
                         "teste": bool(pessoa["teste"]),
                         "fotoUrl": caminho_da_imagem(pessoa["foto"]),
                     },
@@ -1916,7 +1949,12 @@ def estado_da_sala(sala):
 
 
 def pessoa_resumida(usuario):
-    return {"id": usuario["id"], "nome": usuario["nome"], "fotoUrl": caminho_da_imagem(usuario["foto"])}
+    return {
+        "id": usuario["id"],
+        "nome": usuario["nome"],
+        "usuario": usuario["usuario"],
+        "fotoUrl": caminho_da_imagem(usuario["foto"]),
+    }
 
 
 def quem_esta_na_sala(sala_id):
