@@ -17,7 +17,7 @@ from typing import Annotated, Any
 import httpx
 from fastapi import BackgroundTasks, Depends, FastAPI, Header, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, Response
+from fastapi.responses import FileResponse, JSONResponse, Response
 from pydantic import BaseModel
 
 from app.correio import enviar_email
@@ -27,10 +27,22 @@ from app.database import (
     contar_titulos,
     criar_tabelas,
     ler_configuracao,
+    ler_traducoes,
     salvar_configuracao,
     salvar_titulo,
+    salvar_traducao,
 )
-from app.importar import VERSAO_DO_CATALOGO, atualizar_catalogo, importar_tudo, salvar_do_tmdb
+from app.idioma import (
+    EMAIL_DE_NOVA_SENHA,
+    IDIOMAS_EXTRAS,
+    LINGUA_DO_TMDB,
+    ROTULOS_DA_EQUIPE,
+    escolher_idioma,
+    idioma_atual,
+    lingua_do_tmdb,
+    traduzir,
+)
+from app.importar import VERSAO_DO_CATALOGO, atualizar_catalogo, guardar_traducao_do_tmdb, importar_tudo, salvar_do_tmdb
 from app.match import calcular_sintonia, perfil_de_generos
 from app.perfis_teste import criar_perfis_teste
 from app.seguranca import conferir_senha, gerar_hash, novo_token, precisa_refazer_o_hash, problema_na_senha
@@ -67,6 +79,7 @@ CABECALHOS_DE_SEGURANCA = {
 
 @app.middleware("http")
 async def colocar_cabecalhos_de_seguranca(request: Request, chamar_rota):
+    idioma_atual.set(escolher_idioma(request.headers.get("x-idioma"), request.headers.get("accept-language")))
     resposta = await chamar_rota(request)
     for nome, valor in CABECALHOS_DE_SEGURANCA.items():
         resposta.headers.setdefault(nome, valor)
@@ -83,6 +96,15 @@ app.add_middleware(
 
 criar_tabelas()
 
+
+@app.exception_handler(HTTPException)
+async def responder_erro_traduzido(request: Request, erro: HTTPException):
+    idioma = escolher_idioma(request.headers.get("x-idioma"), request.headers.get("accept-language"))
+    return JSONResponse(
+        {"detail": traduzir(erro.detail, idioma)}, status_code=erro.status_code, headers=getattr(erro, "headers", None)
+    )
+
+
 if ler_configuracao("sessoes_com_hash", "nao") != "sim":
     with conectar() as _conexao:
         _conexao.execute("DELETE FROM sessoes")
@@ -96,6 +118,14 @@ with conectar() as _conexao:
 estado = {"importando": False}
 
 
+traducoes: dict[tuple[int, str], tuple[str | None, str | None, str | None]] = ler_traducoes()
+
+
+def recarregar_traducoes():
+    traducoes.clear()
+    traducoes.update(ler_traducoes())
+
+
 def preparar_banco():
     estado["importando"] = True
     try:
@@ -103,6 +133,7 @@ def preparar_banco():
         if CRIAR_PERFIS_DE_TESTE:
             criar_perfis_teste()
         salvar_configuracao("versao_do_catalogo", VERSAO_DO_CATALOGO)
+        recarregar_traducoes()
     finally:
         estado["importando"] = False
 
@@ -112,6 +143,7 @@ def completar_banco():
     try:
         atualizar_catalogo()
         salvar_configuracao("versao_do_catalogo", VERSAO_DO_CATALOGO)
+        recarregar_traducoes()
     except Exception as erro:
         print("Não consegui atualizar o catálogo agora:", erro)
     finally:
@@ -125,7 +157,7 @@ if chave_configurada():
         threading.Thread(target=completar_banco, daemon=True).start()
 
 cache: dict[str, Any] = {"filmes": [], "atualizado_em": 0.0}
-cache_detalhes: dict[int, Any] = {}
+cache_detalhes: dict[tuple[int, str], Any] = {}
 
 
 SELECT_TITULOS = """
@@ -137,12 +169,13 @@ SELECT_TITULOS = """
 
 
 def titulo_para_site(linha):
+    titulo, sinopse, poster = traducoes.get((linha["id"], idioma_atual.get()), (None, None, None))
     return {
         "id": linha["id"],
         "type": linha["tipo"],
-        "title": linha["titulo"],
-        "description": linha["sinopse"] or "",
-        "posterUrl": linha["poster"],
+        "title": titulo or linha["titulo"],
+        "description": sinopse or linha["sinopse"] or "",
+        "posterUrl": poster or linha["poster"],
         "genres": linha["generos"].split(",") if linha["generos"] else [],
         "rating": linha["nota"],
         "year": (linha["lancamento"] or "")[:4],
@@ -181,7 +214,11 @@ def buscar_em_alta():
                     genero_ids=filme.get("genre_ids", []),
                 )
             )
-        return buscar_titulos_por_id(conexao, ids)
+        for idioma in IDIOMAS_EXTRAS:
+            for filme in pedir("/trending/movie/week", language=LINGUA_DO_TMDB[idioma])["results"]:
+                guardar_traducao_do_tmdb(conexao, filme, "filme", idioma)
+    recarregar_traducoes()
+    return ids
 
 
 @app.get("/")
@@ -209,7 +246,8 @@ def top5():
             if not cache["filmes"]:
                 raise HTTPException(status_code=502, detail="Não consegui falar com o TMDB") from None
 
-    return cache["filmes"][:5]
+    with conectar() as conexao:
+        return buscar_titulos_por_id(conexao, cache["filmes"][:5])
 
 
 @app.get("/generos")
@@ -262,6 +300,9 @@ def buscar_no_tmdb(termo):
     return ids
 
 
+TITULOS_TRADUZIDOS = "SELECT titulo_id FROM titulo_traducoes WHERE titulo LIKE ?"
+
+
 @app.get("/filmes")
 def listar_filmes(
     genero: str | None = None,
@@ -289,11 +330,11 @@ def listar_filmes(
     if busca:
         if encontrados_no_tmdb:
             marcadores = ",".join("?" for _ in encontrados_no_tmdb)
-            condicoes.append(f"(t.titulo LIKE ? OR t.id IN ({marcadores}))")
-            valores.extend([f"%{busca}%", *encontrados_no_tmdb])
+            condicoes.append(f"(t.titulo LIKE ? OR t.id IN ({TITULOS_TRADUZIDOS}) OR t.id IN ({marcadores}))")
+            valores.extend([f"%{busca}%", f"%{busca}%", *encontrados_no_tmdb])
         else:
-            condicoes.append("t.titulo LIKE ?")
-            valores.append(f"%{busca}%")
+            condicoes.append(f"(t.titulo LIKE ? OR t.id IN ({TITULOS_TRADUZIDOS}))")
+            valores.extend([f"%{busca}%", f"%{busca}%"])
 
     if tipo in ("filme", "serie"):
         condicoes.append("t.tipo = ?")
@@ -316,8 +357,9 @@ def listar_filmes(
 
 @app.get("/filmes/{titulo_id}")
 def detalhes_filme(titulo_id: int):
-    if titulo_id in cache_detalhes:
-        return cache_detalhes[titulo_id]
+    idioma = idioma_atual.get()
+    if (titulo_id, idioma) in cache_detalhes:
+        return cache_detalhes[(titulo_id, idioma)]
 
     with conectar() as conexao:
         linha = conexao.execute(
@@ -334,6 +376,7 @@ def detalhes_filme(titulo_id: int):
     try:
         dados = pedir(
             caminho,
+            language=lingua_do_tmdb(),
             append_to_response=("credits" if e_filme else "aggregate_credits") + ",watch/providers",
         )
     except httpx.HTTPError:
@@ -353,24 +396,38 @@ def detalhes_filme(titulo_id: int):
             }
         )
 
+    if idioma != "pt" and (dados.get("title") or dados.get("name") or dados.get("overview")):
+        novo_titulo = dados.get("title") or dados.get("name")
+        nova_sinopse = dados.get("overview")
+        novo_poster = IMAGEM_URL + dados["poster_path"] if dados.get("poster_path") else None
+        with conectar() as conexao:
+            salvar_traducao(conexao, titulo_id, idioma, novo_titulo, nova_sinopse, novo_poster)
+        antigo = traducoes.get((titulo_id, idioma), (None, None, None))
+        traducoes[(titulo_id, idioma)] = (
+            novo_titulo or antigo[0],
+            nova_sinopse or antigo[1],
+            novo_poster or antigo[2],
+        )
+
     detalhes = titulo_para_site(linha)
+    rotulo_direcao, rotulo_criacao = ROTULOS_DA_EQUIPE[idioma]
     detalhes["genres"] = [genero["name"] for genero in dados.get("genres", [])] or detalhes["genres"]
     detalhes["cast"] = elenco
 
     if e_filme:
         detalhes["runtime"] = dados.get("runtime")
-        detalhes["directorsLabel"] = "Direção"
+        detalhes["directorsLabel"] = rotulo_direcao
         detalhes["directors"] = [
             pessoa["name"] for pessoa in creditos.get("crew", []) if pessoa.get("job") == "Director"
         ]
     else:
         detalhes["seasons"] = dados.get("number_of_seasons")
-        detalhes["directorsLabel"] = "Criação"
+        detalhes["directorsLabel"] = rotulo_criacao
         detalhes["directors"] = [pessoa["name"] for pessoa in dados.get("created_by", [])]
 
     detalhes["watch"] = onde_assistir(dados)
 
-    cache_detalhes[titulo_id] = detalhes
+    cache_detalhes[(titulo_id, idioma)] = detalhes
     return detalhes
 
 
@@ -653,17 +710,19 @@ def hash_do_token(token):
     return hashlib.sha256(token.encode()).hexdigest()
 
 
-def email_de_nova_senha(nome, link):
+def email_de_nova_senha(nome, link, idioma="pt"):
+    frases = EMAIL_DE_NOVA_SENHA[idioma]
     primeiro_nome = nome.replace(" (teste)", "").split(" ")[0]
-    texto = (
-        f"Oi, {primeiro_nome}!\n\n"
-        "Alguém (esperamos que você) pediu para trocar a senha da sua conta no Contracena.\n\n"
-        f"Para criar uma senha nova, abra este link:\n{link}\n\n"
-        "O link vale por 1 hora e só funciona uma vez.\n"
-        "Se não foi você, pode ignorar este e-mail: sua senha continua a mesma.\n\n"
-        "Contracena"
+    texto = "\n\n".join(
+        [
+            frases["oi"].format(nome=primeiro_nome),
+            frases["pedido"],
+            f"{frases['abrir']}\n{link}",
+            frases["aviso"],
+            "Contracena",
+        ]
     )
-    nome_seguro = html.escape(primeiro_nome)
+    saudacao = html.escape(frases["oi"].format(nome=primeiro_nome))
     link_seguro = html.escape(link, quote=True)
     corpo = f"""
     <div style="background:#fdf6f6;padding:32px 16px;font-family:Arial,sans-serif;color:#111111">
@@ -671,19 +730,15 @@ def email_de_nova_senha(nome, link):
         <p style="margin:0 0 24px;font-size:28px;font-weight:bold;letter-spacing:-0.5px">
           CONTRA<span style="color:#e0143c">CENA</span>
         </p>
-        <p style="margin:0 0 16px;font-size:16px">Oi, {nome_seguro}!</p>
-        <p style="margin:0 0 24px;font-size:16px;line-height:1.5">
-          Alguém (esperamos que você) pediu para trocar a senha da sua conta. É só clicar no botão para criar uma nova.
-        </p>
+        <p style="margin:0 0 16px;font-size:16px">{saudacao}</p>
+        <p style="margin:0 0 24px;font-size:16px;line-height:1.5">{html.escape(frases["botao_texto"])}</p>
         <a href="{link_seguro}" style="display:inline-block;background:#e0143c;color:#ffffff;text-decoration:none;
-          padding:14px 24px;font-size:16px;font-weight:bold">Criar senha nova</a>
-        <p style="margin:24px 0 0;font-size:13px;line-height:1.5;color:#555555">
-          O link vale por 1 hora e só funciona uma vez. Se não foi você, pode ignorar este e-mail: sua senha continua a mesma.
-        </p>
+          padding:14px 24px;font-size:16px;font-weight:bold">{html.escape(frases["botao"])}</a>
+        <p style="margin:24px 0 0;font-size:13px;line-height:1.5;color:#555555">{html.escape(frases["aviso"])}</p>
       </div>
     </div>
     """
-    return texto, corpo
+    return frases["assunto"], texto, corpo
 
 
 @app.post("/senha/esqueci")
@@ -714,8 +769,8 @@ def esqueci_a_senha(dados: PedidoDeNovaSenha, tarefas: BackgroundTasks):
         )
 
     link = f"{ENDERECO_DO_SITE}/?redefinir={token}"
-    texto, corpo = email_de_nova_senha(usuario["nome"], link)
-    tarefas.add_task(enviar_email, usuario["email"], "Crie uma senha nova no Contracena", texto, corpo)
+    assunto, texto, corpo = email_de_nova_senha(usuario["nome"], link, idioma_atual.get())
+    tarefas.add_task(enviar_email, usuario["email"], assunto, texto, corpo)
     return resposta
 
 

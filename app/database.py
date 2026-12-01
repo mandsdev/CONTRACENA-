@@ -94,6 +94,14 @@ def criar_tabelas():
 
             CREATE INDEX IF NOT EXISTS mensagens_conversa ON mensagens (de_id, para_id);
 
+            CREATE TABLE IF NOT EXISTS titulo_traducoes (
+                titulo_id INTEGER NOT NULL REFERENCES titulos(id) ON DELETE CASCADE,
+                idioma TEXT NOT NULL,
+                titulo TEXT,
+                sinopse TEXT,
+                PRIMARY KEY (titulo_id, idioma)
+            );
+
             CREATE TABLE IF NOT EXISTS favoritos (
                 usuario_id INTEGER NOT NULL REFERENCES usuarios(id) ON DELETE CASCADE,
                 titulo_id INTEGER NOT NULL REFERENCES titulos(id) ON DELETE CASCADE,
@@ -201,6 +209,7 @@ COLUNAS_NOVAS = {
         "nota": "TEXT",
         "resolvida_em": "TEXT",
     },
+    "titulo_traducoes": {"poster": "TEXT"},
 }
 
 
@@ -260,3 +269,24 @@ def salvar_configuracao(chave, valor):
             "ON CONFLICT (chave) DO UPDATE SET valor = excluded.valor",
             (chave, str(valor)),
         )
+
+
+def salvar_traducao(conexao, titulo_id, idioma, titulo, sinopse, poster=None):
+    conexao.execute(
+        """
+        INSERT INTO titulo_traducoes (titulo_id, idioma, titulo, sinopse, poster) VALUES (?, ?, ?, ?, ?)
+        ON CONFLICT(titulo_id, idioma) DO UPDATE SET
+            titulo = COALESCE(excluded.titulo, titulo_traducoes.titulo),
+            sinopse = COALESCE(excluded.sinopse, titulo_traducoes.sinopse),
+            poster = COALESCE(excluded.poster, titulo_traducoes.poster)
+        """,
+        (titulo_id, idioma, titulo or None, sinopse or None, poster or None),
+    )
+
+
+def ler_traducoes():
+    with conectar() as conexao:
+        linhas = conexao.execute("SELECT titulo_id, idioma, titulo, sinopse, poster FROM titulo_traducoes").fetchall()
+    return {
+        (linha["titulo_id"], linha["idioma"]): (linha["titulo"], linha["sinopse"], linha["poster"]) for linha in linhas
+    }

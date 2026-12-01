@@ -1,6 +1,7 @@
 import time
 
-from app.database import conectar, criar_tabelas, salvar_titulo
+from app.database import conectar, criar_tabelas, salvar_titulo, salvar_traducao
+from app.idioma import IDIOMAS_EXTRAS, LINGUA_DO_TMDB
 from app.tmdb import IMAGEM_URL, chave_configurada, pedir
 
 PAGINAS_FILMES_POPULARES = 50
@@ -8,7 +9,7 @@ PAGINAS_FILMES_MAIS_VOTADOS = 50
 PAGINAS_SERIES_POPULARES = 25
 PAGINAS_SERIES_MAIS_VOTADAS = 50
 
-VERSAO_DO_CATALOGO = 2
+VERSAO_DO_CATALOGO = 4
 
 GENEROS_DE_SERIE = {
     10759: [28, 12],
@@ -83,6 +84,47 @@ def importar_lista(conexao, tipo, ordem, paginas, avisar):
     return total
 
 
+LISTAS_DO_CATALOGO = (
+    ("filme", "popularity.desc", PAGINAS_FILMES_POPULARES),
+    ("serie", "popularity.desc", PAGINAS_SERIES_POPULARES),
+    ("filme", "vote_count.desc", PAGINAS_FILMES_MAIS_VOTADOS),
+    ("serie", "vote_count.desc", PAGINAS_SERIES_MAIS_VOTADAS),
+)
+
+
+def guardar_traducao_do_tmdb(conexao, item, tipo, idioma):
+    linha = conexao.execute(
+        "SELECT id FROM titulos WHERE tmdb_id = ? AND tipo = ?", (item["id"], tipo)
+    ).fetchone()
+    if not linha:
+        return False
+    poster = IMAGEM_URL + item["poster_path"] if item.get("poster_path") else None
+    salvar_traducao(conexao, linha["id"], idioma, item.get("title") or item.get("name"), item.get("overview"), poster)
+    return True
+
+
+def importar_traducoes(conexao, avisar):
+    for idioma in IDIOMAS_EXTRAS:
+        total = 0
+        for tipo, ordem, paginas in LISTAS_DO_CATALOGO:
+            caminho = "/discover/movie" if tipo == "filme" else "/discover/tv"
+            for pagina in range(1, paginas + 1):
+                dados = pedir(
+                    caminho,
+                    language=LINGUA_DO_TMDB[idioma],
+                    sort_by=ordem,
+                    include_adult="false",
+                    page=pagina,
+                    **{"vote_count.gte": 200},
+                )
+                for item in dados["results"]:
+                    if guardar_traducao_do_tmdb(conexao, item, tipo, idioma):
+                        total += 1
+                conexao.commit()
+                time.sleep(0.1)
+        avisar(f"Traduções em {idioma}: {total} títulos.")
+
+
 def importar_mais_votados(conexao, avisar):
     filmes = importar_lista(conexao, "filme", "vote_count.desc", PAGINAS_FILMES_MAIS_VOTADOS, avisar)
     series = importar_lista(conexao, "serie", "vote_count.desc", PAGINAS_SERIES_MAIS_VOTADAS, avisar)
@@ -100,12 +142,14 @@ def importar_tudo(avisar=print):
         importar_lista(conexao, "filme", "popularity.desc", PAGINAS_FILMES_POPULARES, avisar)
         importar_lista(conexao, "serie", "popularity.desc", PAGINAS_SERIES_POPULARES, avisar)
         importar_mais_votados(conexao, avisar)
+        importar_traducoes(conexao, avisar)
     avisar("Pronto! Catálogo importado.")
 
 
 def atualizar_catalogo(avisar=print):
     with conectar() as conexao:
         importar_mais_votados(conexao, avisar)
+        importar_traducoes(conexao, avisar)
     avisar("Pronto! Catálogo atualizado.")
 
 
