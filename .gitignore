@@ -7,3 +7,4 @@ data/*.log
 .venv-1/
 .vscode/
 data/*.db-*
+data/backups/

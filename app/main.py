@@ -7,6 +7,7 @@ import base64
 import json
 import re
 import secrets
+import shutil
 import threading
 import time
 import math
@@ -23,6 +24,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, Response
 from pydantic import BaseModel
 
+from app.backup import iniciar_copias_diarias, montar_backup_completo
 from app.correio import enviar_email
 from app.database import (
     NOMES_DE_USUARIO_RESERVADOS,
@@ -172,6 +174,8 @@ if chave_configurada():
         threading.Thread(target=completar_banco, daemon=True).start()
     else:
         threading.Thread(target=preencher_classificacoes, daemon=True).start()
+
+iniciar_copias_diarias()
 
 cache: dict[str, Any] = {"filmes": [], "atualizado_em": 0.0}
 cache_detalhes: dict[tuple[int, str], Any] = {}
@@ -2324,6 +2328,13 @@ async def tirar_do_ar(usuario_id):
         conexao.execute("UPDATE salas SET ativa = 0 WHERE dono_id = ?", (usuario_id,))
     for sala in salas:
         await encerrar_presencas(sala["id"])
+
+
+@app.get("/moderacao/backup")
+def baixar_backup(admin: AdminLogado, tarefas: BackgroundTasks):
+    arquivo = montar_backup_completo(PASTA_DAS_IMAGENS)
+    tarefas.add_task(shutil.rmtree, arquivo.parent, ignore_errors=True)
+    return FileResponse(arquivo, media_type="application/zip", filename=arquivo.name)
 
 
 @app.get("/moderacao/denuncias")
