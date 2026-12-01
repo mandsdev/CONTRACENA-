@@ -1,5 +1,7 @@
 import time
 
+import httpx
+
 from app.database import conectar, criar_tabelas, salvar_titulo, salvar_traducao
 from app.idioma import IDIOMAS_EXTRAS, LINGUA_DO_TMDB
 from app.tmdb import IMAGEM_URL, chave_configurada, pedir
@@ -151,6 +153,73 @@ def atualizar_catalogo(avisar=print):
         importar_mais_votados(conexao, avisar)
         importar_traducoes(conexao, avisar)
     avisar("Pronto! Catálogo atualizado.")
+
+
+ORDEM_DAS_CLASSIFICACOES = ["L", "10", "12", "14", "16", "18"]
+
+EQUIVALENTES_DOS_EUA = {
+    "G": "L",
+    "PG": "10",
+    "PG-13": "14",
+    "R": "16",
+    "NC-17": "18",
+    "TV-Y": "L",
+    "TV-G": "L",
+    "TV-Y7": "10",
+    "TV-PG": "10",
+    "TV-14": "14",
+    "TV-MA": "18",
+}
+
+
+def normalizar_classificacao_brasileira(valor):
+    valor = valor.strip().upper()
+    if valor in ("L", "AL", "LIVRE"):
+        return "L"
+    valor = valor.removeprefix("A")
+    return valor if valor in ORDEM_DAS_CLASSIFICACOES else None
+
+
+def mais_restritiva(classificacoes):
+    validas = [c for c in classificacoes if c in ORDEM_DAS_CLASSIFICACOES]
+    return max(validas, key=ORDEM_DAS_CLASSIFICACOES.index) if validas else None
+
+
+def classificacao_do_tmdb(tmdb_id, tipo):
+    if tipo == "filme":
+        resultados = pedir(f"/movie/{tmdb_id}/release_dates").get("results", [])
+        por_pais = {
+            r["iso_3166_1"]: [d.get("certification") or "" for d in r.get("release_dates", [])] for r in resultados
+        }
+    else:
+        resultados = pedir(f"/tv/{tmdb_id}/content_ratings").get("results", [])
+        por_pais = {r["iso_3166_1"]: [r.get("rating") or ""] for r in resultados}
+
+    brasileira = mais_restritiva(normalizar_classificacao_brasileira(c) for c in por_pais.get("BR", []))
+    if brasileira:
+        return brasileira
+    americana = mais_restritiva(EQUIVALENTES_DOS_EUA.get(c.strip().upper()) for c in por_pais.get("US", []))
+    return americana or ""
+
+
+def preencher_classificacoes(avisar=print):
+    with conectar() as conexao:
+        pendentes = conexao.execute("SELECT id, tmdb_id, tipo FROM titulos WHERE classificacao IS NULL").fetchall()
+        if not pendentes:
+            return
+        avisar(f"Buscando a classificação indicativa de {len(pendentes)} títulos...")
+        for posicao, linha in enumerate(pendentes, 1):
+            try:
+                classificacao = classificacao_do_tmdb(linha["tmdb_id"], linha["tipo"])
+            except httpx.HTTPError as erro:
+                avisar(f"Não consegui a classificação do título {linha['id']}: {erro}")
+                continue
+            conexao.execute("UPDATE titulos SET classificacao = ? WHERE id = ?", (classificacao, linha["id"]))
+            if posicao % 50 == 0:
+                conexao.commit()
+                avisar(f"Classificações: {posicao}/{len(pendentes)}")
+            time.sleep(0.05)
+    avisar("Pronto! Classificações salvas.")
 
 
 if __name__ == "__main__":

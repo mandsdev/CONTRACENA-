@@ -10,7 +10,9 @@ import secrets
 import threading
 import time
 import math
+import unicodedata
 import urllib.parse
+from difflib import SequenceMatcher, get_close_matches
 from datetime import datetime, timezone
 from typing import Annotated, Any
 
@@ -42,7 +44,15 @@ from app.idioma import (
     lingua_do_tmdb,
     traduzir,
 )
-from app.importar import VERSAO_DO_CATALOGO, atualizar_catalogo, guardar_traducao_do_tmdb, importar_tudo, salvar_do_tmdb
+from app.importar import (
+    ORDEM_DAS_CLASSIFICACOES,
+    VERSAO_DO_CATALOGO,
+    atualizar_catalogo,
+    guardar_traducao_do_tmdb,
+    importar_tudo,
+    preencher_classificacoes,
+    salvar_do_tmdb,
+)
 from app.match import calcular_sintonia, perfil_de_generos
 from app.perfis_teste import criar_perfis_teste
 from app.seguranca import conferir_senha, gerar_hash, novo_token, precisa_refazer_o_hash, problema_na_senha
@@ -134,6 +144,7 @@ def preparar_banco():
             criar_perfis_teste()
         salvar_configuracao("versao_do_catalogo", VERSAO_DO_CATALOGO)
         recarregar_traducoes()
+        preencher_classificacoes()
     finally:
         estado["importando"] = False
 
@@ -144,6 +155,7 @@ def completar_banco():
         atualizar_catalogo()
         salvar_configuracao("versao_do_catalogo", VERSAO_DO_CATALOGO)
         recarregar_traducoes()
+        preencher_classificacoes()
     except Exception as erro:
         print("Não consegui atualizar o catálogo agora:", erro)
     finally:
@@ -155,6 +167,8 @@ if chave_configurada():
         threading.Thread(target=preparar_banco, daemon=True).start()
     elif int(ler_configuracao("versao_do_catalogo", "1")) < VERSAO_DO_CATALOGO:
         threading.Thread(target=completar_banco, daemon=True).start()
+    else:
+        threading.Thread(target=preencher_classificacoes, daemon=True).start()
 
 cache: dict[str, Any] = {"filmes": [], "atualizado_em": 0.0}
 cache_detalhes: dict[tuple[int, str], Any] = {}
@@ -179,6 +193,7 @@ def titulo_para_site(linha):
         "genres": linha["generos"].split(",") if linha["generos"] else [],
         "rating": linha["nota"],
         "year": (linha["lancamento"] or "")[:4],
+        "ageRating": linha["classificacao"] or None,
     }
 
 
@@ -303,6 +318,49 @@ def buscar_no_tmdb(termo):
 TITULOS_TRADUZIDOS = "SELECT titulo_id FROM titulo_traducoes WHERE titulo LIKE ?"
 
 
+def normalizar_texto(texto):
+    sem_acento = unicodedata.normalize("NFKD", texto or "")
+    sem_acento = "".join(letra for letra in sem_acento if not unicodedata.combining(letra))
+    return " ".join(sem_acento.casefold().split())
+
+
+def buscar_parecidos(termo):
+    termo = normalizar_texto(termo)
+    if len(termo) < 4:
+        return []
+    with conectar() as conexao:
+        linhas = conexao.execute(
+            "SELECT id, titulo FROM titulos UNION ALL SELECT titulo_id, titulo FROM titulo_traducoes WHERE titulo IS NOT NULL"
+        ).fetchall()
+    ids_por_nome: dict[str, set[int]] = {}
+    for linha in linhas:
+        ids_por_nome.setdefault(normalizar_texto(linha["titulo"]), set()).add(linha["id"])
+    parecidos = get_close_matches(termo, ids_por_nome.keys(), n=10, cutoff=0.8)
+    comecos = [
+        nome
+        for nome in ids_por_nome
+        if len(nome) > len(termo) and SequenceMatcher(None, termo, nome[: len(termo)]).ratio() >= 0.85
+    ]
+    nomes = list(dict.fromkeys([*parecidos, *comecos]))[:30]
+    return [titulo_id for nome in nomes for titulo_id in ids_por_nome[nome]]
+
+
+def relevancia(termo, filme, popularidade):
+    termo = normalizar_texto(termo)
+    nome = normalizar_texto(filme["title"])
+    if nome == termo:
+        nivel = 4
+    elif nome.startswith(termo):
+        nivel = 3
+    elif termo in nome:
+        nivel = 2
+    elif SequenceMatcher(None, termo, nome).ratio() >= 0.8:
+        nivel = 1.5
+    else:
+        nivel = 1
+    return (nivel, popularidade or 0)
+
+
 @app.get("/filmes")
 def listar_filmes(
     genero: str | None = None,
@@ -310,6 +368,7 @@ def listar_filmes(
     tipo: str | None = None,
     ordem: str = "popularidade",
     limite: int = 20,
+    idade: int | None = None,
 ):
     condicoes = []
     valores: list[str | int] = []
@@ -326,6 +385,8 @@ def listar_filmes(
 
     busca = (busca or "").strip()
     encontrados_no_tmdb = buscar_no_tmdb(busca) if len(busca) >= 2 else []
+    if busca:
+        encontrados_no_tmdb = list(dict.fromkeys([*encontrados_no_tmdb, *buscar_parecidos(busca)]))
 
     if busca:
         if encontrados_no_tmdb:
@@ -340,19 +401,28 @@ def listar_filmes(
         condicoes.append("t.tipo = ?")
         valores.append(tipo)
 
+    if idade is not None:
+        permitidas = [c for c in ORDEM_DAS_CLASSIFICACOES if c == "L" or int(c) <= idade]
+        condicoes.append(f"t.classificacao IN ({','.join('?' for _ in permitidas)})")
+        valores.extend(permitidas)
+
     sql = SELECT_TITULOS
     if condicoes:
         sql += " WHERE " + " AND ".join(condicoes)
 
     colunas = {"nota": "t.nota", "recentes": "t.lancamento"}
     coluna = colunas.get(ordem, "t.popularidade")
+    limite = max(1, min(limite, 100))
     sql += f" GROUP BY t.id ORDER BY {coluna} DESC LIMIT ?"
-    valores.append(max(1, min(limite, 100)))
+    valores.append(300 if busca else limite)
 
     with conectar() as conexao:
         linhas = conexao.execute(sql, valores).fetchall()
 
-    return [titulo_para_site(linha) for linha in linhas]
+    filmes = [(titulo_para_site(linha), linha["popularidade"]) for linha in linhas]
+    if busca:
+        filmes.sort(key=lambda par: relevancia(busca, par[0], par[1]), reverse=True)
+    return [filme for filme, _ in filmes[:limite]]
 
 
 @app.get("/filmes/{titulo_id}")

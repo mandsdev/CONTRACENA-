@@ -210,6 +210,7 @@ COLUNAS_NOVAS = {
         "resolvida_em": "TEXT",
     },
     "titulo_traducoes": {"poster": "TEXT"},
+    "titulos": {"classificacao": "TEXT"},
 }
 
 
