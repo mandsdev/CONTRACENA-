@@ -166,6 +166,27 @@ def traduzir(mensagem, idioma=None):
     return mensagem
 
 
+EMAIL_DE_CONFIRMACAO = {
+    "pt": {
+        "assunto": "Seu código do Contracena: {codigo}",
+        "oi": "Oi, {nome}!",
+        "pedido": "Use este código para confirmar seu e-mail no Contracena:",
+        "aviso": "O código vale por 30 minutos. Se você não criou uma conta no Contracena, pode ignorar este e-mail.",
+    },
+    "en": {
+        "assunto": "Your Contracena code: {codigo}",
+        "oi": "Hi, {nome}!",
+        "pedido": "Use this code to confirm your email on Contracena:",
+        "aviso": "The code works for 30 minutes. If you didn't create a Contracena account, you can ignore this email.",
+    },
+    "es": {
+        "assunto": "Tu código de Contracena: {codigo}",
+        "oi": "¡Hola, {nome}!",
+        "pedido": "Usa este código para confirmar tu correo en Contracena:",
+        "aviso": "El código vale por 30 minutos. Si no creaste una cuenta en Contracena, puedes ignorar este correo.",
+    },
+}
+
 EMAIL_DE_NOVA_SENHA = {
     "pt": {
         "assunto": "Crie uma senha nova no Contracena",

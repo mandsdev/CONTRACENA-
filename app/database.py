@@ -135,6 +135,14 @@ def criar_tabelas():
 
             CREATE INDEX IF NOT EXISTS sala_mensagens_sala ON sala_mensagens (sala_id, id);
 
+            CREATE TABLE IF NOT EXISTS confirmacoes_de_email (
+                usuario_id INTEGER PRIMARY KEY REFERENCES usuarios(id) ON DELETE CASCADE,
+                codigo_hash TEXT NOT NULL,
+                expira_em REAL NOT NULL,
+                tentativas INTEGER NOT NULL DEFAULT 0,
+                enviado_em REAL NOT NULL
+            );
+
             CREATE TABLE IF NOT EXISTS redefinicoes_de_senha (
                 token_hash TEXT PRIMARY KEY,
                 usuario_id INTEGER NOT NULL REFERENCES usuarios(id) ON DELETE CASCADE,
@@ -165,7 +173,12 @@ def criar_tabelas():
             );
             """
         )
+        ja_tinha_confirmacao = "email_confirmado_em" in {
+            linha["name"] for linha in conexao.execute("PRAGMA table_info(usuarios)")
+        }
         adicionar_colunas_que_faltam(conexao)
+        if not ja_tinha_confirmacao:
+            conexao.execute("UPDATE usuarios SET email_confirmado_em = CURRENT_TIMESTAMP")
         preencher_nomes_de_usuario(conexao)
         criar_indices(conexao)
         conexao.commit()
@@ -205,6 +218,7 @@ COLUNAS_NOVAS_DE_USUARIOS = {
     "mostrar_sessoes": "INTEGER NOT NULL DEFAULT 0",
     "usuario": "TEXT",
     "nascimento": "TEXT",
+    "email_confirmado_em": "TEXT",
 }
 
 COLUNAS_NOVAS = {

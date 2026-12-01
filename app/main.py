@@ -1,6 +1,7 @@
 import asyncio
 import contextlib
 import hashlib
+import hmac
 import os
 import html
 import base64
@@ -39,6 +40,7 @@ from app.database import (
     salvar_traducao,
 )
 from app.idioma import (
+    EMAIL_DE_CONFIRMACAO,
     EMAIL_DE_NOVA_SENHA,
     IDIOMAS_EXTRAS,
     LINGUA_DO_TMDB,
@@ -593,7 +595,7 @@ def perfil_publico(conexao, usuario):
 
 
 def eh_admin(usuario):
-    return usuario["email"].lower() in ADMINS
+    return bool(usuario["email_confirmado_em"]) and usuario["email"].lower() in ADMINS
 
 
 def usuario_para_site(conexao, usuario):
@@ -603,6 +605,7 @@ def usuario_para_site(conexao, usuario):
         "admin": eh_admin(usuario),
         "mostrarSessoes": bool(usuario["mostrar_sessoes"]),
         "nascimento": usuario["nascimento"],
+        "emailConfirmado": bool(usuario["email_confirmado_em"]),
     }
 
 
@@ -827,8 +830,109 @@ def recomendar_titulos(usuario: UsuarioLogado, limite: int = 20):
     return [titulo_para_site(linha) for linha in escolhidos]
 
 
+VALIDADE_DO_CODIGO = 30 * 60
+ESPERA_PARA_REENVIAR = 60
+TENTATIVAS_DO_CODIGO = 5
+
+
+def email_de_confirmacao(nome, codigo, idioma="pt"):
+    frases = EMAIL_DE_CONFIRMACAO[idioma]
+    primeiro_nome = nome.replace(" (teste)", "").split(" ")[0]
+    assunto = frases["assunto"].format(codigo=codigo)
+    texto = "\n\n".join(
+        [frases["oi"].format(nome=primeiro_nome), frases["pedido"], codigo, frases["aviso"], "Contracena"]
+    )
+    corpo = f"""
+    <div style="background:#fdf6f6;padding:32px 16px;font-family:Arial,sans-serif;color:#111111">
+      <div style="max-width:480px;margin:0 auto;background:#ffffff;border:1px solid #111111;padding:32px">
+        <p style="margin:0 0 24px;font-size:28px;font-weight:bold;letter-spacing:-0.5px">
+          CONTRA<span style="color:#e0143c">CENA</span>
+        </p>
+        <p style="margin:0 0 16px;font-size:16px">{html.escape(frases["oi"].format(nome=primeiro_nome))}</p>
+        <p style="margin:0 0 16px;font-size:16px;line-height:1.5">{html.escape(frases["pedido"])}</p>
+        <p style="margin:0 0 24px;font-size:36px;font-weight:bold;letter-spacing:8px;color:#e0143c">{codigo}</p>
+        <p style="margin:0;font-size:13px;line-height:1.5;color:#555555">{html.escape(frases["aviso"])}</p>
+      </div>
+    </div>
+    """
+    return assunto, texto, corpo
+
+
+def mandar_codigo_de_confirmacao(conexao, usuario, tarefas):
+    codigo = f"{secrets.randbelow(1_000_000):06d}"
+    agora = time.time()
+    conexao.execute(
+        """INSERT INTO confirmacoes_de_email (usuario_id, codigo_hash, expira_em, tentativas, enviado_em)
+        VALUES (?, ?, ?, 0, ?)
+        ON CONFLICT (usuario_id) DO UPDATE SET
+            codigo_hash = excluded.codigo_hash,
+            expira_em = excluded.expira_em,
+            tentativas = 0,
+            enviado_em = excluded.enviado_em""",
+        (usuario["id"], hash_do_token(codigo), agora + VALIDADE_DO_CODIGO, agora),
+    )
+    assunto, texto, corpo = email_de_confirmacao(usuario["nome"], codigo, idioma_atual.get())
+    tarefas.add_task(enviar_email, usuario["email"], assunto, texto, corpo)
+
+
+def usuario_confirmado(usuario: UsuarioLogado):
+    if not usuario["email_confirmado_em"]:
+        raise HTTPException(
+            status_code=403,
+            detail="Confirme seu e-mail para usar essa parte do Contracena. O código está na sua caixa de entrada.",
+        )
+    return usuario
+
+
+UsuarioConfirmado = Annotated[dict, Depends(usuario_confirmado)]
+
+
+class CodigoDeConfirmacao(BaseModel):
+    codigo: str
+
+
+@app.post("/eu/email/reenviar")
+def reenviar_codigo(usuario: UsuarioLogado, tarefas: BackgroundTasks):
+    if usuario["email_confirmado_em"]:
+        return {"ok": True}
+    with conectar() as conexao:
+        ultimo = conexao.execute(
+            "SELECT enviado_em FROM confirmacoes_de_email WHERE usuario_id = ?", (usuario["id"],)
+        ).fetchone()
+        if ultimo and time.time() - ultimo["enviado_em"] < ESPERA_PARA_REENVIAR:
+            raise HTTPException(status_code=429, detail="Espere um minutinho antes de pedir outro código.")
+        mandar_codigo_de_confirmacao(conexao, usuario, tarefas)
+    return {"ok": True}
+
+
+@app.post("/eu/email/confirmar")
+def confirmar_email(dados: CodigoDeConfirmacao, usuario: UsuarioLogado):
+    with conectar() as conexao:
+        if usuario["email_confirmado_em"]:
+            return usuario_para_site(conexao, usuario)
+        pedido = conexao.execute(
+            "SELECT * FROM confirmacoes_de_email WHERE usuario_id = ?", (usuario["id"],)
+        ).fetchone()
+        if not pedido or pedido["expira_em"] < time.time():
+            raise HTTPException(status_code=400, detail="Esse código expirou. Peça um novo.")
+        if pedido["tentativas"] >= TENTATIVAS_DO_CODIGO:
+            raise HTTPException(status_code=429, detail="Muitas tentativas erradas. Peça um código novo.")
+        codigo = re.sub(r"\D", "", dados.codigo)
+        if not hmac.compare_digest(hash_do_token(codigo), pedido["codigo_hash"]):
+            conexao.execute(
+                "UPDATE confirmacoes_de_email SET tentativas = tentativas + 1 WHERE usuario_id = ?", (usuario["id"],)
+            )
+            raise HTTPException(status_code=400, detail="Código incorreto. Confere e tenta de novo.")
+        conexao.execute(
+            "UPDATE usuarios SET email_confirmado_em = CURRENT_TIMESTAMP WHERE id = ?", (usuario["id"],)
+        )
+        conexao.execute("DELETE FROM confirmacoes_de_email WHERE usuario_id = ?", (usuario["id"],))
+        atualizado = conexao.execute("SELECT * FROM usuarios WHERE id = ?", (usuario["id"],)).fetchone()
+        return usuario_para_site(conexao, atualizado)
+
+
 @app.post("/cadastro")
-def cadastrar(dados: DadosCadastro):
+def cadastrar(dados: DadosCadastro, tarefas: BackgroundTasks):
     nome = dados.nome.strip()
     email = dados.email.strip().lower()
 
@@ -867,6 +971,7 @@ def cadastrar(dados: DadosCadastro):
                 (cursor.lastrowid, genero),
             )
         usuario = conexao.execute("SELECT * FROM usuarios WHERE id = ?", (cursor.lastrowid,)).fetchone()
+        mandar_codigo_de_confirmacao(conexao, usuario, tarefas)
         return abrir_sessao(conexao, usuario)
 
 
@@ -1341,7 +1446,7 @@ def buscar_pessoas(busca: str, usuario: UsuarioLogado):
     termo_do_usuario = normalizar_nome_de_usuario(termo)
     if len(termo_do_usuario) < 2 and len(termo) < 2:
         return []
-    condicoes = ["u.id != ?", "u.suspenso_em IS NULL"]
+    condicoes = ["u.id != ?", "u.suspenso_em IS NULL", "u.email_confirmado_em IS NOT NULL"]
     valores: list[str | int] = [usuario["id"]]
     if not usuario["teste"]:
         condicoes.append("u.teste = 0")
@@ -1454,7 +1559,7 @@ def listar_matches(usuario: UsuarioLogado):
         bloqueados = ids_bloqueados(conexao, usuario["id"])
 
         resultados = []
-        consulta = "SELECT * FROM usuarios WHERE id != ? AND suspenso_em IS NULL"
+        consulta = "SELECT * FROM usuarios WHERE id != ? AND suspenso_em IS NULL AND email_confirmado_em IS NOT NULL"
         if not usuario["teste"]:
             consulta += " AND teste = 0"
         for outro in conexao.execute(consulta, (usuario["id"],)).fetchall():
@@ -1495,7 +1600,7 @@ def listar_matches(usuario: UsuarioLogado):
 
 
 @app.post("/matches/{outro_id}")
-async def dar_match(outro_id: int, usuario: UsuarioLogado):
+async def dar_match(outro_id: int, usuario: UsuarioConfirmado):
     if outro_id == usuario["id"]:
         raise HTTPException(status_code=400, detail="Você não pode dar match em você mesma.")
 
@@ -1719,7 +1824,7 @@ def ler_conversa(outro_id: int, usuario: UsuarioLogado):
 
 
 @app.post("/conversas/{outro_id}")
-async def enviar_mensagem(outro_id: int, dados: NovaMensagem, usuario: UsuarioLogado):
+async def enviar_mensagem(outro_id: int, dados: NovaMensagem, usuario: UsuarioConfirmado):
     texto = dados.texto.strip()
     if not texto:
         raise HTTPException(status_code=400, detail="Escreva alguma coisa antes de enviar.")
@@ -2079,7 +2184,7 @@ def buscar_sala(conexao, sala_id, usuario):
 
 
 @app.post("/salas")
-async def nova_sala(dados: NovaSala, usuario: UsuarioLogado):
+async def nova_sala(dados: NovaSala, usuario: UsuarioConfirmado):
     lido = ler_link_de_video(dados.link)
     if not lido:
         raise HTTPException(
@@ -2096,7 +2201,7 @@ async def nova_sala(dados: NovaSala, usuario: UsuarioLogado):
 
 
 @app.post("/salas/trailer/{titulo_id}")
-async def sala_do_trailer(titulo_id: int, usuario: UsuarioLogado):
+async def sala_do_trailer(titulo_id: int, usuario: UsuarioConfirmado):
     with conectar() as conexao:
         titulo = conexao.execute("SELECT * FROM titulos WHERE id = ?", (titulo_id,)).fetchone()
     if not titulo:
@@ -2160,7 +2265,7 @@ async def encerrar_sala(sala_id: str, usuario: UsuarioLogado):
 
 
 @app.post("/salas/{sala_id}/mensagens")
-async def mensagem_na_sala(sala_id: str, dados: NovaMensagemDaSala, usuario: UsuarioLogado):
+async def mensagem_na_sala(sala_id: str, dados: NovaMensagemDaSala, usuario: UsuarioConfirmado):
     texto = dados.texto.strip()
     if not texto:
         raise HTTPException(status_code=400, detail="Escreva alguma coisa antes de enviar.")

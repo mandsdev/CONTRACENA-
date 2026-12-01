@@ -31,7 +31,8 @@ def criar_perfis_teste(avisar=print):
                 continue
 
             cursor = conexao.execute(
-                "INSERT INTO usuarios (nome, email, senha_hash, teste, usuario) VALUES (?, ?, ?, 1, ?)",
+                """INSERT INTO usuarios (nome, email, senha_hash, teste, usuario, email_confirmado_em)
+                VALUES (?, ?, ?, 1, ?, CURRENT_TIMESTAMP)""",
                 (f"{nome} (teste)", email, gerar_hash(SENHA_DOS_TESTES), nome_de_usuario_livre(conexao, nome)),
             )
             usuario_id = cursor.lastrowid
